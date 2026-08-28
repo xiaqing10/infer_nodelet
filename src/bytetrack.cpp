@@ -37,6 +37,7 @@ BYTETracker::BYTETracker(const bytetrack_params& params, bool write_flag_, bool 
   this->debug_enabled = (params.track_debug != 0);
   set_track_debug(this->debug_enabled);
   this->min_points_len = min_points_len_;
+  this->track_retention_days = (params.track_retention_days > 0) ? params.track_retention_days : 5;
   cout << "Init tracker!" << endl;
 }
 
@@ -83,15 +84,16 @@ static bool mkdir_p(const std::string& path) {
     return mkdir(p.c_str(), S_IRWXU) == 0 || errno == EEXIST;
 }
 
-// 清理超过3天的旧轨迹目录
-static void clean_old_track_dirs(const std::string& base_path) {
+// 清理超过 retention_days 天的旧轨迹日期目录
+static void clean_old_track_dirs(const std::string& base_path, int retention_days) {
     DIR* dir = opendir(base_path.c_str());
     if (!dir) return;
 
     auto now = std::chrono::system_clock::now();
     std::time_t now_t = std::chrono::system_clock::to_time_t(now);
-    struct tm now_tm = *std::localtime(&now_t);
-    const std::time_t FIVE_DAYS = 1 * 24 * 3600;
+    // 用日期零点做基准：日期目录若早于 (retention_days 天前此刻) 则删除。
+    // 这样“昨天”的轨迹一定保留（在保留窗口内），不会被误删。
+    std::time_t cutoff = now_t - (std::time_t)retention_days * 24 * 3600;
 
     struct dirent* entry;
     while ((entry = readdir(dir)) != nullptr) {
@@ -103,9 +105,10 @@ static void clean_old_track_dirs(const std::string& base_path) {
         if (strptime(name.c_str(), "%Y-%m-%d", &tm) == nullptr) continue;
         std::time_t dir_t = std::mktime(&tm);
 
-        if (now_t - dir_t > FIVE_DAYS) {
+        if (dir_t < cutoff) {
             std::string dir_path = base_path + "/" + name;
-            ROS_INFO("CLEAN would remove %s, now_t=%ld dir_t=%ld diff=%ld FIVE_DAYS=%ld", dir_path.c_str(), (long)now_t, (long)dir_t, (long)(now_t - dir_t), (long)FIVE_DAYS);
+            ROS_INFO("CLEAN removing old track dir %s (dir_t=%ld cutoff=%ld retention_days=%d)",
+                     dir_path.c_str(), (long)dir_t, (long)cutoff, retention_days);
             int ret = nftw(dir_path.c_str(), [](const char* fpath, const struct stat*, int, struct FTW*) -> int {
                 return remove(fpath);
             }, 64, FTW_DEPTH | FTW_PHYS);
@@ -160,9 +163,17 @@ vector<STrack> BYTETracker::update(const vector<DetectorRetData>& objects) {
     }
   }
 
-  // 每天清理一次超过5天的旧轨迹目录
+  // 每天清理一次超过 track_retention_days 天的旧轨迹目录
   if(this->write_flag){
-      clean_old_track_dirs(this->write_path);
+      auto now_c = std::chrono::system_clock::now();
+      std::time_t now_t = std::chrono::system_clock::to_time_t(now_c);
+      struct tm tm_buf;
+      localtime_r(&now_t, &tm_buf);
+      int today = tm_buf.tm_yday;
+      if (today != this->last_clean_day_) {
+          this->last_clean_day_ = today;
+          clean_old_track_dirs(this->write_path, this->track_retention_days);
+      }
   }
 
   // 1正常的 激活 2 正常的 未激活  3 丢失的 激活 4 删除的 激活 5删除的 未激活

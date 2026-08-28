@@ -82,13 +82,13 @@ namespace infer_ns {
                                  int abandon_class,
                                  int abandon_stride,
                                  int abandon_rate,
-                                 int vechile_color_rate,
                                  const std::string& byte_track_config_file,
-                                 bool write_flag,
-                                 bool save_img_flag,
-                                 const std::string& write_path,
-                                 int min_points_len,
-                                 bool roi_enabled,
+                                  bool write_flag,
+                                  bool save_img_flag,
+                                  const std::string& write_path,
+                                  int min_points_len,
+                                  int track_retention_days,
+                                  bool roi_enabled,
                                  float roi_height_ratio,
                                  float roi_width_ratio,
                                  float roi_y_ratio,
@@ -114,11 +114,13 @@ namespace infer_ns {
             infer_node->loadParam(pub_img, pub_tracker, pub_fps,
                                   param.camera_type, param.camera_direction,
                                   param.pole_name,
-                                  vechile_color_rate, abandon_rate,
+                                  abandon_rate,
                                   param.publish_img,
                                   param.draw_tracker);
             infer_node->setWriteParam(byte_track_config_file, write_flag, save_img_flag,
                                      write_path, min_points_len);
+            infer_node->setTrackRetentionDays(track_retention_days);
+            infer_node->traffic_analyzer.setRetentionDays(track_retention_days);
             infer_node->setSavePubImg(save_pub_img, save_pub_interval);
             infer_node->setSaveDetImg(save_det_img, save_pub_interval);
             infer_node->setRoiParams(roi_enabled, roi_height_ratio, roi_width_ratio,
@@ -151,14 +153,20 @@ namespace infer_ns {
                     infer_node->traffic_analyzer.setConfig(
                         templates_path, events_path, 1920, 1080,
                         stationary_frames, stationary_threshold);
+                    // 指定车道数（<=0 表示按轨迹自动聚类）
+                    {
+                        int lane_count = 0;
+                        nh.param("traffic_analyzer/lane_count", lane_count, 0);
+                        infer_node->traffic_analyzer.setLaneCount(lane_count);
+                    }
                     // Try loading existing templates; if none, learn from yesterday's tracks
                     {
-                        std::string template_file = templates_path + "/" + param.camera_type + "_" + param.camera_direction + ".json";
+                        std::string template_file = templates_path + "/" + param.pole_name + "_" + param.camera_type + "_" + param.camera_direction + ".json";
                         struct stat st;
                         bool has_templates = (stat(template_file.c_str(), &st) == 0);
                         if (has_templates) {
                             infer_node->traffic_analyzer.loadTemplates(
-                                param.camera_type, param.camera_direction);
+                                param.camera_type, param.camera_direction, param.pole_name);
                         } else {
                             // Learn from yesterday's tracks
                             auto now = std::chrono::system_clock::now();
@@ -167,13 +175,13 @@ namespace infer_ns {
                             std::stringstream day;
                             day << std::put_time(std::localtime(&t), "%Y-%m-%d");
                             std::string tracks_dir = write_path + day.str() + "/tracks/";
-                            LOG_INFO("No templates for %s-%s, learning from %s",
-                                     param.camera_type.c_str(), param.camera_direction.c_str(),
+                            LOG_INFO("No templates for %s-%s-%s, learning from %s",
+                                     param.pole_name.c_str(), param.camera_type.c_str(), param.camera_direction.c_str(),
                                      tracks_dir.c_str());
                             infer_node->traffic_analyzer.learnTemplates(
-                                tracks_dir, param.camera_type, param.camera_direction);
+                                tracks_dir, param.camera_type, param.camera_direction, param.pole_name);
                             infer_node->traffic_analyzer.saveTemplates(
-                                param.camera_type, param.camera_direction);
+                                param.camera_type, param.camera_direction, param.pole_name);
                         }
                     }
 
@@ -196,14 +204,17 @@ namespace infer_ns {
 #else
             infer_node->load_det_model(model_paths[0],dev_id, det_class, det_stride);
 #endif
-#if USE_SOPHON
-            // Sophon 下颜色分类与抛洒物模型为全局共享单实例，在 onInit 中一次性加载，
+#if USE_SOPHON || USE_RKNN
+            // Sophon/RKNN 下颜色分类与抛洒物模型为全局共享单实例，在 onInit 中一次性加载，
             // 这里不再为每路加载独立模型。
+#elif USE_NVIDIA
+            // NVIDIA batch 模式使用全局共享模型；非 batch 模式使用每路独立模型
+            if (!g_nvidia_batch_mode) {
+                infer_node->load_abandon_model(model_paths[3],dev_id,abandon_class,abandon_stride);
+                infer_node->load_color_model(model_paths[1]);
+            }
 #else
             infer_node->load_abandon_model(model_paths[3],dev_id,abandon_class,abandon_stride);
-#endif
-#if (USE_SOPHON || USE_NVIDIA) && !USE_SOPHON
-            infer_node->load_color_model(model_paths[1]);
 #endif
 
             // Start processing threads
@@ -234,10 +245,15 @@ namespace infer_ns {
                 std::thread(&InferDet::publishThread, infer_node).detach();
             }
 #endif
-#if (USE_SOPHON || USE_NVIDIA) && !USE_SOPHON
-            std::thread(&InferDet::vehicleColor, infer_node).detach();
-#endif
-#if !USE_SOPHON
+#if USE_NVIDIA
+            if (!g_nvidia_batch_mode) {
+                // 非 batch 模式：颜色/抛洒物为每路实例线程
+                std::thread(&InferDet::vehicleColor, infer_node).detach();
+                std::thread(&InferDet::abandonDetect, infer_node).detach();
+            }
+#elif USE_RKNN
+            // RKNN 颜色/抛洒物为全局共享，不再启动每路线程
+#elif !USE_SOPHON
             std::thread(&InferDet::abandonDetect, infer_node).detach();
 #endif
 
@@ -449,16 +465,24 @@ namespace infer_ns {
 
             // Load models & parameters ------------------------------------------
             auto model_paths = loadModelPaths(private_nh);
-            int abandon_rate = 5, vechile_color_rate = 10, min_points_len = 30;
+            int abandon_rate = 5, min_points_len = 30;
             std::string write_path = "/home/files/nfsroot/", byte_track_config_file = "";
             bool write_flag = false;
             bool save_img_flag = false;
 
             private_nh.param("abandon_rate", abandon_rate, abandon_rate);
-            private_nh.param("vechile_color_rate", vechile_color_rate, vechile_color_rate);
             private_nh.param("min_points_len", min_points_len, min_points_len);
             private_nh.param("write_path", write_path, write_path);
             private_nh.param("byte_track_config_file", byte_track_config_file, byte_track_config_file);
+
+            // 轨迹/交通事件保存天数（默认5天），同时用于轨迹记录清理与 traffic_analyzer 事件清理
+            int track_retention_days = 5;
+            private_nh.param("track_retention_days", track_retention_days, track_retention_days);
+            if (track_retention_days <= 0) track_retention_days = 5;
+
+            // 是否启用抛洒物检测 / 颜色分类（默认关闭；某些项目不需要）
+            private_nh.param("enable_abandon_detect", g_enable_abandon, false);
+            private_nh.param("enable_color_detect", g_enable_color, false);
             private_nh.param("write_flag", write_flag, write_flag);
             private_nh.param("save_img_flag", save_img_flag, save_img_flag);
 
@@ -614,20 +638,24 @@ namespace infer_ns {
             g_color_result_queues.resize(infer_params.size());
             g_abandon_result_queues.resize(infer_params.size());
 
-            // 全局共享的颜色分类与抛洒物模型：只加载一次，供所有相机复用
-            g_color_model = std::make_unique<RESNET>();
-            g_color_model->Init(model_paths[1]);
-            LOG_INFO("Global color model initialized: %s", model_paths[1].c_str());
-            g_abandon_model = std::make_unique<Detector>();
-            g_abandon_model->init(model_paths[3], 0, 3, 3);
-            LOG_INFO("Global abandon model initialized: %s", model_paths[3].c_str());
+            // 全局共享的颜色分类与抛洒物模型：只加载一次，供所有相机复用（仅在对应开关启用时加载）
+            if (g_enable_color) {
+                g_color_model = std::make_unique<RESNET>();
+                g_color_model->Init(model_paths[1]);
+                LOG_INFO("Global color model initialized: %s", model_paths[1].c_str());
+            }
+            if (g_enable_abandon) {
+                g_abandon_model = std::make_unique<Detector>();
+                g_abandon_model->init(model_paths[3], 0, 3, 3);
+                LOG_INFO("Global abandon model initialized: %s", model_paths[3].c_str());
+            }
 
             // 启动全局三段式流水线线程 + 共享 worker
             int effective_max_full = (max_full > 0) ? max_full : (int)infer_params.size();
             std::thread(batch_preprocess_thread, batch_size, effective_max_full).detach();
             std::thread(batch_postprocess_thread).detach();
-            std::thread(color_infer_thread).detach();
-            std::thread(abandon_infer_thread).detach();
+            if (g_enable_color) std::thread(color_infer_thread).detach();
+            if (g_enable_abandon) std::thread(abandon_infer_thread).detach();
 #elif USE_RKNN
             // 创建全局共享的 RKNN pipeline
             std::string det_model_type = "auto";
@@ -651,6 +679,22 @@ namespace infer_ns {
                 std::thread(rknn_infer_thread, core).detach();
             }
             // 结果由 processResult 线程异步消费
+
+            // 全局共享的颜色分类与抛洒物模型：只加载一次，供所有相机复用（仅在对应开关启用时加载）
+            g_color_result_queues.resize(infer_params.size());
+            g_abandon_result_queues.resize(infer_params.size());
+            if (g_enable_color) {
+                g_color_model = std::make_unique<GlobalColorModel>();
+                g_color_model->Init(model_paths[1]);
+                LOG_INFO("Global color model initialized: %s", model_paths[1].c_str());
+            }
+            if (g_enable_abandon) {
+                g_abandon_model = std::make_unique<Detector>();
+                g_abandon_model->init(model_paths[3], 0, 3, 3);
+                LOG_INFO("Global abandon model initialized: %s", model_paths[3].c_str());
+            }
+            if (g_enable_color) std::thread(color_infer_thread).detach();
+            if (g_enable_abandon) std::thread(abandon_infer_thread).detach();
 #elif USE_NVIDIA
             if (g_nvidia_batch_mode) {
                 // 创建全局共享的 NVIDIA batch pipeline
@@ -682,6 +726,22 @@ namespace infer_ns {
                 int effective_max_full = (max_full > 0) ? max_full : (int)infer_params.size();
                 std::thread(batch_preprocess_thread, batch_size, effective_max_full).detach();
                 std::thread(batch_postprocess_thread).detach();
+
+                // NVIDIA batch 模式下，颜色分类与抛洒物为全局共享模型（与 Sophon 一致）
+                g_color_result_queues.resize(infer_params.size());
+                g_abandon_result_queues.resize(infer_params.size());
+                if (g_enable_color) {
+                    g_color_model = std::make_unique<GlobalColorModel>();
+                    g_color_model->init(model_paths[1]);
+                    LOG_INFO("Global color model initialized: %s", model_paths[1].c_str());
+                }
+                if (g_enable_abandon) {
+                    g_abandon_model = std::make_unique<Detector>();
+                    g_abandon_model->init(model_paths[3], 0, 3, 3);
+                    LOG_INFO("Global abandon model initialized: %s", model_paths[3].c_str());
+                }
+                if (g_enable_color) std::thread(color_infer_thread).detach();
+                if (g_enable_abandon) std::thread(abandon_infer_thread).detach();
             }
 #endif
 
@@ -725,8 +785,8 @@ namespace infer_ns {
                 }
 #endif
                 startInferenceThread(infer_params[infer_index], model_paths,dev_id, det_class,det_stride,abandon_class,abandon_stride ,abandon_rate,
-                                    vechile_color_rate, byte_track_config_file,
-                                    write_flag, save_img_flag, write_path, min_points_len,
+                                    byte_track_config_file,
+                                    write_flag, save_img_flag, write_path, min_points_len, track_retention_days,
                                     cam_roi_enabled, cam_roi_h, cam_roi_w, cam_roi_y, cam_roi_x, conf_threshold, nms_threshold, process_delay_print_interval, save_pub_img, save_pub_interval, save_det_img, private_nh);
             }
         }

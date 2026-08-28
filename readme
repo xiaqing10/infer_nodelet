@@ -139,11 +139,13 @@ CMakeLists 通过互斥宏选择后端：`USE_CAMBRICON` / `USE_SOPHON` / `USE_A
 
 | 平台 | 检测架构 | 模型加载 | 颜色分类 | 抛洒物 | SHM |
 |---|---|---|---|---|---|
-| Sophon | 全局三段式批量 | 全局共享 `g_pipeline`/`g_color_model`/`g_abandon_model` | 有（全局共享 worker） | 全局共享 worker | 支持 |
-| RKNN | 全局多核并行（3 NPU 核） | 全局共享 `g_pipeline` | 无 | 每路 | 支持 |
-| NVIDIA | 每路同步 | 每路独立 `Detector`/`VehicleColorDetector` | 有 | 每路跳帧 | 配置支持但无读取线程* |
+| Sophon | 全局三段式批量 | 全局共享 `g_pipeline`/`g_color_model`/`g_abandon_model`（受开关） | 有（全局共享 worker，开关） | 全局共享 worker（开关） | 支持 |
+| RKNN | 全局多核并行（3 NPU 核） | 全局共享 `g_pipeline`/`g_color_model`/`g_abandon_model`（受开关） | 有（全局共享 worker，开关） | 全局共享 worker（开关） | 支持 |
+| NVIDIA | 每路同步 / 全局批量（`batch_mode`） | batch：全局共享；非 batch：每路独立 | batch：全局共享 worker（开关）；非 batch：每路 worker | batch：全局共享（开关）；非 batch：每路 | 支持（batch 模式） |
 | Cambricon | 每路同步 | 每路独立 `Detector` | 无 | 每路跳帧 | 配置支持但无读取线程* |
 | Ascend | 每路同步 | 每路独立 `Detector` | 无 | 每路跳帧 | 配置支持但无读取线程* |
+
+> 颜色/抛洒物开关 `enable_color_detect` / `enable_abandon_detect`（各平台 yaml 均支持）：全局共享模式下（Sophon / RKNN / NVIDIA batch）控制**是否加载**全局颜色/抛洒物模型并启动全局 worker，默认 `false`（不加载、不启动）。NVIDIA 非 batch 模式走每路实例，**不受**此开关控制（保持原有行为）。
 
 > \* SHM 说明：`use_shm` 配置与 `shm_reader` 初始化对所有平台生效（`infer_auxiliary.cpp:82`）。但 SHM **读取线程**仅在 `#if USE_RKNN / #elif USE_SOPHON / #elif USE_NVIDIA`（仅 `batch_mode=true` 时）分支实现（`infer_processing.cpp:281-380`）。Cambricon/Ascend 与 NVIDIA 同步模式若设 `use_shm=true`，主循环会走 `usleep + continue` 空转（`infer_processing.cpp:380`）却无任何线程推入帧数据，导致没有图像。因此实际支持 SHM 的平台：Sophon / RKNN / NVIDIA（批量模式）。
 
@@ -160,10 +162,10 @@ CMakeLists 通过互斥宏选择后端：`USE_CAMBRICON` / `USE_SOPHON` / `USE_A
 ### RKNN (USE_RKNN) —— 全局多核并行
 
 - **架构**：全局 pipeline 内含 `RKNN_NUM_CORES = 3` 个 `YoloV8_det`，各绑定一个 NPU 核（`RKNN_NPU_CORE_0/1/2`，`rknn_pipeline.cpp:4-8`）。3 个推理线程共享同一输入队列并行消费。
-1. **全局模型初始化一次**（`infer_nodelet.cpp:631-653`）：`RknnPipeline`（检测，`conf/nms` 经 `setDetectThresholds` 生效，model_type 由 `det_model_type` 指定，默认 `auto`）。颜色/抛洒物模型路径不用于主检测。
+1. **全局模型初始化一次**（`infer_nodelet.cpp:631-653`）：`RknnPipeline`（检测，`conf/nms` 经 `setDetectThresholds` 生效，model_type 由 `det_model_type` 指定，默认 `auto`）。颜色/抛洒物为**全局共享模型**：`enable_color_detect=true` 时加载 `RknnColorClassifier g_color_model`（`color_classifier_rknn.cpp`），`enable_abandon_detect=true` 时加载 `Detector g_abandon_model`，各只加载一次供所有相机复用。
 2. **3 个推理线程** `rknn_infer_thread`（`infer_pipeline_threads.cpp:14`）：每核一个，消费共享 `g_infer_queue` → `det.Detect` → 路由到各自 `g_result_queues[camera_id]`。
 3. **输入**：每路 `processRadarCamera` 同步喂帧（`infer_processing.cpp:495-507`）→ 推 `g_infer_queue` → `continue`（推理由 rknn 线程异步完成）；SHM 读取线程也推 `g_infer_queue`。
-4. **每路 `processResult`**（`infer_processing.cpp:776`）：消费 `g_result_queues` → ByteTrack / 雷达 / 抛洒物（每路 `abandonRecQueue` + 每路 `abandonDetect` 线程，同 Cambricon）/ 发布。**无颜色分类**（`infer.h` 中仅 SOPHON/NVIDIA 有 `vehicle_color_detector`）。
+4. **每路 `processResult`**（`infer_processing.cpp:776`）：消费 `g_result_queues` → ByteTrack / 雷达 / **颜色分类**（`class_id>2 && area>2000` 时 crop → `g_color_queue` → 全局 `color_infer_thread` → `g_color_result_queues`）→ **抛洒物**（`g_abandon_queue` → 全局 `abandon_infer_thread` → `g_abandon_result_queues`）/ 发布。
 5. **SHM 输入**：独立线程读共享内存 → 推 `g_infer_queue`（`infer_processing.cpp:332`）。
 
 ### NVIDIA (USE_NVIDIA) —— 双模式（每路同步 / 全局批量）
@@ -181,7 +183,8 @@ CMakeLists 通过互斥宏选择后端：`USE_CAMBRICON` / `USE_SOPHON` / `USE_A
 - **三段式流水线**（同 Sophon）：
   1. `batch_preprocess_thread`（`infer_pipeline_threads.cpp:48`）：round-robin 扫描各相机 `g_cam_frame_queues`，每路最多取 1 帧、多次扫描凑满 `max_full`（上限 `batch_size`；ROI 开时钳制 ≤ batch_size/2）→ `preprocessAndForward`（`pre_process`→`forward`→`export_batch_data`，`nvidia_pipeline.cpp:89`）
   2. `batch_postprocess_thread`：`postProcess`（`nvidia_pipeline.cpp:152`，用随队列传递的 `nvidia_pparams`/`nvidia_output`，可并行）→ 解码 → ROI 槽位坐标映射回原图并入父相机 → `nmsMerge` 去重 → 按 camera_id 路由到 `g_result_queues`
-  3. **每路 `processResult`**（`infer_processing.cpp:776`）：消费 `g_result_queues[camera_id_]` → ByteTrack → 雷达 → 颜色（crop → `vehicleColorQueue` → 每路 `vehicleColor` 线程）→ 抛洒物（每路 `abandonRecQueue` + `abandonDetect` 线程）→ 发布（`publishThread`）
+  3. **每路 `processResult`**（`infer_processing.cpp:776`）：消费 `g_result_queues[camera_id_]` → ByteTrack → 雷达 → **颜色**（crop → `g_color_queue` → 全局 `color_infer_thread` → `g_color_result_queues`）→ **抛洒物**（`g_abandon_queue` → 全局 `abandon_infer_thread` → `g_abandon_result_queues`）→ 发布（`publishThread`）
+- **全局共享颜色/抛洒物**（`infer_nodelet.cpp:730-744`）：与 Sophon 一致，batch 模式下颜色/抛洒物为**全局共享模型**，在 `enable_color_detect` / `enable_abandon_detect=true` 时加载一次并启动全局 worker `color_infer_thread` / `abandon_infer_thread`，供所有相机复用；默认 `false` 不加载。若开关关闭，`processResult` 相应分支直接 `continue` 跳过。
 - **SHM 输入**：batch 模式支持 SHM（`use_shm=true` 时独立线程读共享内存 → 推 `g_cam_frame_queues`，`infer_processing.cpp:359-380`）。
 
 ### Cambricon (USE_CAMBRICON) —— 每路同步

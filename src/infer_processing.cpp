@@ -39,6 +39,7 @@ void InferDet::processVideoFile(std::string video_path, int index) {
 
     bytetrack_params params;
     bytetrack_yaml_parse(byte_track_config_file, params);
+    params.track_retention_days = track_retention_days;
     BYTETracker bytetrack(params, write_flag, save_img_flag, write_path, min_points_len, camera_type, camera_direction, pole_name);
     bytetrack.setTrackRemovedCallback(
         [this](int track_id, int class_id, const std::vector<std::vector<float>>& track_points) -> std::string {
@@ -56,7 +57,7 @@ void InferDet::processVideoFile(std::string video_path, int index) {
                 pts.push_back(pt);
             }
             TrafficEventType evt = traffic_analyzer.analyzeTrajectory(track_id, class_id, pts,
-                                                camera_type, camera_direction, img_src);
+                                                camera_type, camera_direction, pole_name, img_src);
             switch (evt) {
                 case TrafficEventType::WRONG_WAY: return "wrong_way";
                 case TrafficEventType::STATIONARY: return "stationary";
@@ -383,6 +384,7 @@ int InferDet::processRadarCamera(int index){
     // 跟踪部分
     bytetrack_params params;
     bytetrack_yaml_parse(byte_track_config_file, params);
+    params.track_retention_days = track_retention_days;
     BYTETracker bytetrack(params, write_flag, save_img_flag, write_path, min_points_len,  camera_type, camera_direction, pole_name);
     bytetrack.setTrackRemovedCallback(
         [this](int track_id, int class_id, const std::vector<std::vector<float>>& track_points) -> std::string {
@@ -400,7 +402,7 @@ int InferDet::processRadarCamera(int index){
                 pts.push_back(pt);
             }
             TrafficEventType evt = traffic_analyzer.analyzeTrajectory(track_id, class_id, pts,
-                                                camera_type, camera_direction, img_src);
+                                                camera_type, camera_direction, pole_name, img_src);
             switch (evt) {
                 case TrafficEventType::WRONG_WAY: return "wrong_way";
                 case TrafficEventType::STATIONARY: return "stationary";
@@ -778,6 +780,7 @@ void InferDet::processResult() {
 
     bytetrack_params params;
     bytetrack_yaml_parse(byte_track_config_file, params);
+    params.track_retention_days = track_retention_days;
     BYTETracker bytetrack(params, write_flag, save_img_flag, write_path, min_points_len, camera_type, camera_direction, pole_name);
     bytetrack.setTrackRemovedCallback(
         [this](int track_id, int class_id, const std::vector<std::vector<float>>& track_points) -> std::string {
@@ -795,7 +798,7 @@ void InferDet::processResult() {
                 pts.push_back(pt);
             }
             TrafficEventType evt = traffic_analyzer.analyzeTrajectory(track_id, class_id, pts,
-                                                camera_type, camera_direction, img_src);
+                                                camera_type, camera_direction, pole_name, img_src);
             switch (evt) {
                 case TrafficEventType::WRONG_WAY: return "wrong_way";
                 case TrafficEventType::STATIONARY: return "stationary";
@@ -864,13 +867,27 @@ void InferDet::processResult() {
 #endif
         // 抛洒物检测
         rec_index++;
-        if (rec_index % abandon_rate == 0) {
+#if USE_SOPHON || USE_RKNN
+        const bool abandon_enabled = g_enable_abandon;
+#elif USE_NVIDIA
+        const bool abandon_enabled = g_nvidia_batch_mode ? g_enable_abandon : true;
+#else
+        const bool abandon_enabled = true;   // cambricon/ascend 常开（保持现状）
+#endif
+        if (abandon_enabled && rec_index % abandon_rate == 0) {
             AbandonInputData input_abandon_data;
             input_abandon_data.im = img_src.clone();
             input_abandon_data.data = res;
-#if USE_SOPHON
+#if USE_SOPHON || USE_RKNN
             input_abandon_data.camera_id = camera_id_;
             g_abandon_queue.Produce(std::move(input_abandon_data));
+#elif USE_NVIDIA
+            if (g_nvidia_batch_mode) {
+                input_abandon_data.camera_id = camera_id_;
+                g_abandon_queue.Produce(std::move(input_abandon_data));
+            } else {
+                abandonRecQueue.Produce(std::move(input_abandon_data));
+            }
 #else
             abandonRecQueue.Produce(std::move(input_abandon_data));
 #endif
@@ -915,19 +932,32 @@ void InferDet::processResult() {
 #endif
 
         // 车辆颜色
-#if USE_SOPHON
-        while (true) {
-            VehicleColorResult vehicle_color_result;
-            auto _c = g_color_result_queues[camera_id_].Consume(vehicle_color_result);
-            if (!_c) break;
-            bytetrack.updateVehicleColor(vehicle_color_result.tracker_id, vehicle_color_result.vehicle_color, vehicle_color_result.confidence);
+#if USE_SOPHON || USE_RKNN
+        if (g_enable_color) {
+            while (true) {
+                VehicleColorResult vehicle_color_result;
+                auto _c = g_color_result_queues[camera_id_].Consume(vehicle_color_result);
+                if (!_c) break;
+                bytetrack.updateVehicleColor(vehicle_color_result.tracker_id, vehicle_color_result.vehicle_color, vehicle_color_result.confidence);
+            }
         }
 #elif USE_NVIDIA
-        while (true) {
-            VehicleColorResult vehicle_color_result;
-            auto _c = vehicleColorResultQueue.Consume(vehicle_color_result);
-            if (!_c) break;
-            bytetrack.updateVehicleColor(vehicle_color_result.tracker_id, vehicle_color_result.vehicle_color, vehicle_color_result.confidence);
+        if (g_nvidia_batch_mode) {
+            if (g_enable_color) {
+                while (true) {
+                    VehicleColorResult vehicle_color_result;
+                    auto _c = g_color_result_queues[camera_id_].Consume(vehicle_color_result);
+                    if (!_c) break;
+                    bytetrack.updateVehicleColor(vehicle_color_result.tracker_id, vehicle_color_result.vehicle_color, vehicle_color_result.confidence);
+                }
+            }
+        } else {
+            while (true) {
+                VehicleColorResult vehicle_color_result;
+                auto _c = vehicleColorResultQueue.Consume(vehicle_color_result);
+                if (!_c) break;
+                bytetrack.updateVehicleColor(vehicle_color_result.tracker_id, vehicle_color_result.vehicle_color, vehicle_color_result.confidence);
+            }
         }
 #endif
 
@@ -947,8 +977,8 @@ void InferDet::processResult() {
             if (x0 < 0 || y0 < 0 || x0 > img_src.cols || x0 + w > img_src.cols || w < 0 || h < 0 || y0 > img_src.rows || y0 + h > img_src.rows)
                 continue;
 
-#if USE_SOPHON
-            if (bbox.class_id > 2 && r.area() > 2000 && !bbox.color_lock) {
+#if USE_SOPHON || USE_RKNN
+            if (g_enable_color && bbox.class_id > 2 && r.area() > 2000 && !bbox.color_lock) {
                 cv::Mat crop_vehicle_img = img_src(cv::Rect(r.x, r.y, r.width, r.height));
                 ModelInputData input_vehicle_data;
                 input_vehicle_data.im = crop_vehicle_img.clone();
@@ -957,12 +987,23 @@ void InferDet::processResult() {
                 g_color_queue.Produce(std::move(input_vehicle_data));
             }
 #elif USE_NVIDIA
-            if (bbox.class_id > 2 && r.area() > 2000 && !bbox.color_lock) {
-                cv::Mat crop_vehicle_img = img_src(cv::Rect(r.x, r.y, r.width, r.height));
-                ModelInputData input_vehicle_data;
-                input_vehicle_data.im = crop_vehicle_img.clone();
-                input_vehicle_data.tracker_id = _id;
-                vehicleColorQueue.Produce(std::move(input_vehicle_data));
+            if (g_nvidia_batch_mode) {
+                if (g_enable_color && bbox.class_id > 2 && r.area() > 2000 && !bbox.color_lock) {
+                    cv::Mat crop_vehicle_img = img_src(cv::Rect(r.x, r.y, r.width, r.height));
+                    ModelInputData input_vehicle_data;
+                    input_vehicle_data.im = crop_vehicle_img.clone();
+                    input_vehicle_data.tracker_id = _id;
+                    input_vehicle_data.camera_id = camera_id_;
+                    g_color_queue.Produce(std::move(input_vehicle_data));
+                }
+            } else {
+                if (bbox.class_id > 2 && r.area() > 2000 && !bbox.color_lock) {
+                    cv::Mat crop_vehicle_img = img_src(cv::Rect(r.x, r.y, r.width, r.height));
+                    ModelInputData input_vehicle_data;
+                    input_vehicle_data.im = crop_vehicle_img.clone();
+                    input_vehicle_data.tracker_id = _id;
+                    vehicleColorQueue.Produce(std::move(input_vehicle_data));
+                }
             }
 #endif
 
@@ -983,8 +1024,20 @@ void InferDet::processResult() {
         {
             DetectorRetDatas abandon_data;
             while (true) {
-#if USE_SOPHON
+#if USE_SOPHON || USE_RKNN
+                if (!g_enable_abandon) { abandon_results.clear(); break; }
                 auto _abandon = g_abandon_result_queues[camera_id_].Consume(abandon_data);
+#elif USE_NVIDIA
+                bool _abandon = false;
+                if (g_nvidia_batch_mode) {
+                    if (!g_enable_abandon) { abandon_results.clear(); break; }
+                    _abandon = g_abandon_result_queues[camera_id_].Consume(abandon_data);
+                } else {
+                    _abandon = abandonResultQueue.Consume(abandon_data);
+                    if (!_abandon) break;
+                    abandon_results = abandon_data.data;
+                    continue;
+                }
 #else
                 auto _abandon = abandonResultQueue.Consume(abandon_data);
 #endif

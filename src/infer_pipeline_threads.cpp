@@ -331,11 +331,14 @@ void batch_postprocess_thread() {
         }
     }
 }
+#else
+#endif
 
-#if USE_SOPHON
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA
 // 全局共享的颜色分类 worker：消费所有路相机提交的车俩 crop，路由结果回对应路
 void color_infer_thread() {
     LOG_INFO("[color_infer] thread started");
+    auto last_log = std::chrono::steady_clock::now();
     while (ros::ok()) {
         ModelInputData input_data;
         if (!g_color_queue.ConsumeSync(input_data)) {
@@ -350,12 +353,19 @@ void color_infer_thread() {
         if (input_data.camera_id >= 0 && input_data.camera_id < (int)g_color_result_queues.size()) {
             g_color_result_queues[input_data.camera_id].Produce(std::move(vcr));
         }
+
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_log).count() >= 5) {
+            LOG_INFO("[color_queue] size=%zu/%d (capacity 64)", g_color_queue.size(), 64);
+            last_log = now;
+        }
     }
 }
 
 // 全局共享的抛洒物检测 worker：消费所有路相机提交的（帧+同帧det框），过滤后路由回对应路
 void abandon_infer_thread() {
     LOG_INFO("[abandon_infer] thread started");
+    auto last_log = std::chrono::steady_clock::now();
     while (ros::ok()) {
         AbandonInputData input_data;
         if (!g_abandon_queue.ConsumeSync(input_data)) {
@@ -391,7 +401,12 @@ void abandon_infer_thread() {
         if (input_data.camera_id >= 0 && input_data.camera_id < (int)g_abandon_result_queues.size()) {
             g_abandon_result_queues[input_data.camera_id].Produce(std::move(results_data));
         }
+
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_log).count() >= 5) {
+            LOG_INFO("[abandon_queue] size=%zu/%d (capacity 16)", g_abandon_queue.size(), 16);
+            last_log = now;
+        }
     }
 }
-#endif // USE_SOPHON
-#endif
+#endif // USE_SOPHON || USE_RKNN || USE_NVIDIA

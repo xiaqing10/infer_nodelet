@@ -18,6 +18,7 @@ struct Trajectory {
     std::vector<TrackPoint> points;
     std::string camera_type;
     std::string camera_direction;
+    std::string pole_name;
 };
 
 struct LaneTemplate {
@@ -36,6 +37,7 @@ struct LaneTemplate {
 struct ViewTemplate {
     std::string camera_type;
     std::string camera_direction;
+    std::string pole_name;
     std::vector<LaneTemplate> lanes;
 };
 
@@ -52,6 +54,7 @@ struct TrafficEvent {
     int lane_id;
     std::string camera_type;
     std::string camera_direction;
+    std::string pole_name;
     long timestamp;
     std::vector<TrackPoint> points;
 };

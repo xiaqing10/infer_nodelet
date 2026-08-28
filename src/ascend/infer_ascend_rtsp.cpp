@@ -87,12 +87,12 @@ namespace infer_ns {
                                   int abandon_class,
                                   int abandon_stride,
                                   int abandon_rate,
-                                  int vechile_color_rate,
                                    const std::string& byte_track_config_file,
                                    bool write_flag,
                                    bool save_img_flag,
                                    const std::string& write_path,
                                    int min_points_len,
+                                   int track_retention_days,
                                    const std::string& pole_name,
                                    ros::NodeHandle& nh) {
             auto infer_node = std::make_shared<InferDet>();
@@ -107,11 +107,13 @@ namespace infer_ns {
             infer_node->loadParam(pub_img, pub_tracker, pub_fps,
                                   param.camera_type, param.camera_direction,
                                   pole_name,
-                                  vechile_color_rate, abandon_rate,
+                                  abandon_rate,
                                   param.publish_img,
                                   param.draw_tracker);
             infer_node->setWriteParam(byte_track_config_file, write_flag, save_img_flag,
                                      write_path, min_points_len);
+            infer_node->setTrackRetentionDays(track_retention_days);
+            infer_node->traffic_analyzer.setRetentionDays(track_retention_days);
 
             {
                 bool ta_enabled = false;
@@ -132,13 +134,19 @@ namespace infer_ns {
                     infer_node->traffic_analyzer.setConfig(
                         templates_path, events_path, 1920, 1080,
                         stationary_frames, stationary_threshold);
+                    // 指定车道数（<=0 表示按轨迹自动聚类）
                     {
-                        std::string template_file = templates_path + "/" + param.camera_type + "_" + param.camera_direction + ".json";
+                        int lane_count = 0;
+                        nh.param("traffic_analyzer/lane_count", lane_count, 0);
+                        infer_node->traffic_analyzer.setLaneCount(lane_count);
+                    }
+                    {
+                        std::string template_file = templates_path + "/" + param.pole_name + "_" + param.camera_type + "_" + param.camera_direction + ".json";
                         struct stat st;
                         bool has_templates = (stat(template_file.c_str(), &st) == 0);
                         if (has_templates) {
                             infer_node->traffic_analyzer.loadTemplates(
-                                param.camera_type, param.camera_direction);
+                                param.camera_type, param.camera_direction, param.pole_name);
                         } else {
                             auto now = std::chrono::system_clock::now();
                             std::time_t t = std::chrono::system_clock::to_time_t(now);
@@ -146,13 +154,13 @@ namespace infer_ns {
                             std::stringstream day;
                             day << std::put_time(std::localtime(&t), "%Y-%m-%d");
                             std::string tracks_dir = write_path + day.str() + "/tracks/";
-                            LOG_INFO("No templates for %s-%s, learning from %s",
-                                     param.camera_type.c_str(), param.camera_direction.c_str(),
+                            LOG_INFO("No templates for %s-%s-%s, learning from %s",
+                                     param.pole_name.c_str(), param.camera_type.c_str(), param.camera_direction.c_str(),
                                      tracks_dir.c_str());
                             infer_node->traffic_analyzer.learnTemplates(
-                                tracks_dir, param.camera_type, param.camera_direction);
+                                tracks_dir, param.camera_type, param.camera_direction, param.pole_name);
                             infer_node->traffic_analyzer.saveTemplates(
-                                param.camera_type, param.camera_direction);
+                                param.camera_type, param.camera_direction, param.pole_name);
                         }
                     }
                 }
@@ -260,18 +268,22 @@ namespace infer_ns {
             LOG_INFO("Found %zu RTSP streams", rtsp_streams.size());
 
             auto model_paths = loadModelPaths(private_nh);
-            int abandon_rate = 5, vechile_color_rate = 10, min_points_len = 30;
+            int abandon_rate = 5, min_points_len = 30;
             std::string write_path = "/home/files/nfsroot/", byte_track_config_file = "";
             bool write_flag = false;
             bool save_img_flag = false;
 
             private_nh.param("abandon_rate", abandon_rate, abandon_rate);
-            private_nh.param("vechile_color_rate", vechile_color_rate, vechile_color_rate);
             private_nh.param("min_points_len", min_points_len, min_points_len);
             private_nh.param("write_path", write_path, write_path);
             private_nh.param("byte_track_config_file", byte_track_config_file, byte_track_config_file);
             private_nh.param("write_flag", write_flag, write_flag);
             private_nh.param("save_img_flag", save_img_flag, save_img_flag);
+
+            // 轨迹/交通事件保存天数（默认5天），同时用于轨迹记录清理与 traffic_analyzer 事件清理
+            int track_retention_days = 5;
+            private_nh.param("track_retention_days", track_retention_days, track_retention_days);
+            if (track_retention_days <= 0) track_retention_days = 5;
 
             XmlRpc::XmlRpcValue model_params;
             private_nh.getParam("model", model_params);
@@ -317,8 +329,8 @@ namespace infer_ns {
                                     det_class, det_stride,
                                     abandon_class, abandon_stride,
                                     abandon_rate,
-                                    vechile_color_rate, byte_track_config_file,
-                                    write_flag, save_img_flag, write_path, min_points_len,
+                                    byte_track_config_file,
+                                    write_flag, save_img_flag, write_path, min_points_len, track_retention_days,
                                     "rtsp" + std::to_string(i),
                                     private_nh);
 

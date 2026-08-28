@@ -30,7 +30,6 @@ void InferDet::loadParam(image_transport::Publisher _pub_img,
                          string _camera_type,
                          string _camera_direction,
                          string _pole_name,
-                         int _vehicle_color_rate,
                          int _abandon_rate,
                          bool _publish_img,
                          bool _draw_tracker)
@@ -41,7 +40,6 @@ void InferDet::loadParam(image_transport::Publisher _pub_img,
         camera_type = std::move(_camera_type);
         camera_direction = std::move(_camera_direction);
         pole_name = std::move(_pole_name);
-        vehicle_color_rate = _vehicle_color_rate;
         abandon_rate = _abandon_rate;
         publish_img = _publish_img;
         draw_tracker = _draw_tracker;

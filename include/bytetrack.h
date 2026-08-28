@@ -32,6 +32,7 @@ struct bytetrack_params {
   int frame_rate = 15;
   int track_buffer = 90;
   int track_debug = 0;
+  int track_retention_days = 5;  // 轨迹保存天数（超过该天数的日期目录会被清理，默认5天）
 };
 
 using TrackRemovedCallback = std::function<std::string(int track_id, int class_id,
@@ -109,6 +110,7 @@ class BYTETracker {
   std::string log_prefix = "[TRACK]";  // 日志前缀，在构造函数中拼接 camera_direction
   bool debug_enabled = false;
   int last_clean_day_ = -1;
+  int track_retention_days = 5;
   int min_points_len = 30;
 
   TrackRemovedCallback track_removed_cb_ = nullptr;

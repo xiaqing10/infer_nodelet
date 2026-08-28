@@ -39,6 +39,7 @@
 #endif
 #if USE_RKNN
 #include "rknn/rknn_pipeline.hpp"
+#include "rknn/color_classifier_rknn.hpp"
 #endif
 #if USE_NVIDIA
 #include "nvidia/vehicle_color.hpp"
@@ -132,9 +133,20 @@ inline std::vector<long long> g_frame_cnt_post;
 inline bool g_roi_save_debug = false;
 inline std::string g_roi_save_path = "/tmp/";
 
-#if USE_SOPHON
+// 是否启用抛洒物检测 / 颜色分类（各平台共用，infer_nodelet.cpp onInit 依 yaml 配置赋值，默认关闭）
+inline bool g_enable_abandon = false;
+inline bool g_enable_color = false;
+
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA
 // 全局共享的颜色分类与抛洒物模型（每路不再各自加载一份）
-inline std::unique_ptr<RESNET> g_color_model;
+#if USE_SOPHON
+using GlobalColorModel = RESNET;
+#elif USE_RKNN
+using GlobalColorModel = RknnColorClassifier;
+#elif USE_NVIDIA
+using GlobalColorModel = VehicleColorDetector;
+#endif
+inline std::unique_ptr<GlobalColorModel> g_color_model;
 inline SafeQueue<ModelInputData, 64> g_color_queue;
 inline std::vector<SafeQueue<VehicleColorResult, 3>> g_color_result_queues;
 inline std::unique_ptr<Detector> g_abandon_model;
@@ -150,7 +162,6 @@ public:
                    const std::string camera_type,
                    const std::string camera_direction,
                    const std::string pole_name,
-                   int vehicle_color_rate,
                    int abandon_rate,
                    bool publish_img = true,
                    bool draw_tracker = true);
@@ -168,6 +179,7 @@ public:
     void setShmParam(const std::string& shm_name);
     void setRoiParams(bool roi_enabled, float roi_height_ratio, float roi_width_ratio,
                       float roi_y_ratio, float roi_x_ratio);
+    void setTrackRetentionDays(int days) { if (days > 0) track_retention_days = days; }
     void setDetectThresholds(float conf_threshold, float nms_threshold);
     void setProcessDelayPrintInterval(int interval_sec) { if (interval_sec > 0) process_delay_print_interval = interval_sec; }
 
@@ -235,12 +247,12 @@ private:
     std::string camera_type;
     std::string camera_direction;
     std::string pole_name;
-    int vehicle_color_rate = 10;
     int abandon_rate = 5;
     int min_points_len = 30;
     bool write_flag = false;
     bool save_img_flag = false;
     std::string write_path = "/tmp/";
+    int track_retention_days = 5;  // 轨迹/事件保存天数（默认5天）
     // 本地保存发布带框图像（离线调试）
     bool save_pub_img = false;
     int save_pub_interval = 5;
@@ -302,7 +314,7 @@ void rknn_infer_thread(int core_id);
 void batch_preprocess_thread(int batch_size, int max_full);
 void batch_postprocess_thread();
 #endif
-#if USE_SOPHON
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA
 void color_infer_thread();
 void abandon_infer_thread();
 #endif

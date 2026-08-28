@@ -1,62 +1,90 @@
-# Set up your params
+# ============================================================================
+# infer_nodelet 配置文件 —— Cambricon (寒武纪 MLU) 平台
+# ============================================================================
+# 说明：本文件为 Cambricon 平台的推理节点配置。所有键名/默认值均由代码按平台
+#       读取，请勿改动键名。调整数值即可切换模型、阈值与功能开关。
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# 1. 图像传输方式
+# ----------------------------------------------------------------------------
+# use_shm: 是否使用共享内存(SHM)接收图像（Cambricon 默认 false，即通过 topic 接收）
 use_shm: false
+
+# ----------------------------------------------------------------------------
+# 2. 模型文件路径（cambricon 模型）
+# ----------------------------------------------------------------------------
 det_engine_name: /home/files/rvf/share/infer_nodelet/model/dh-20251017.cambricon
+# 备选检测模型（按项目需要取消注释切换）：
 #det_engine_name: /home/files/rvf/share/infer_nodelet/model/m9-20251106.cambricon
 abandon_engine_name: /home/files/rvf/share/infer_nodelet/model/abandon.cambricon
-# 检测置信度阈值（过滤得分低于该值的框）与检测器 NMS IoU 阈值
+
+# ----------------------------------------------------------------------------
+# 3. 检测 / 后处理阈值
+# ----------------------------------------------------------------------------
+# conf_threshold: 检测置信度阈值（过滤得分低于该值的框）
+# nms_threshold : 检测器 NMS IoU 阈值
 conf_threshold: 0.25
 nms_threshold: 0.5
-vechile_color_rate: 15  # 车型检测的频率
-abandon_rate: 15  # 抛洒物检测的频率
-min_points_len: 40 # 轨迹保存的最小长度
-write_flag: false # 是否保存轨迹结果
-save_img_flag: false # 是否保存montage图片
-write_path: /data/rvf/infer_data/ # 轨迹结果保存的位置
-byte_track_config_file: /home/files/rvf/share/infer_nodelet/config/bytetrack.yaml # ByteTrack的配置文件
+# abandon_rate: 抛洒物检测频率（每 abandon_rate 帧做一次抛洒物检测）
+abandon_rate: 15
+# min_points_len: 轨迹保存的最小长度（点数）
+min_points_len: 40
 
+# ----------------------------------------------------------------------------
+# 4. 数据输出与保存
+# ----------------------------------------------------------------------------
+write_flag  : false  # 是否保存轨迹结果
+save_img_flag: false # 是否保存 montage 拼接图片
+write_path  : /data/rvf/infer_data/ # 轨迹 / 图片 / 调试图像的保存根路径
+byte_track_config_file: /home/files/rvf/share/infer_nodelet/config/bytetrack.yaml # ByteTrack 跟踪器配置文件（另见 config/bytetrack.yaml）
+# track_retention_days: 轨迹记录与 traffic_analyzer 交通事件的保存天数（默认5天，
+#                       超过该天数的日期目录会被自动清理；保留窗口内“昨天”的轨迹
+#                       不会被删除，保证 traffic_analyzer 可从中学习车道模板）
+track_retention_days: 5
 
-# Traffic analysis configuration
+# ----------------------------------------------------------------------------
+# 5. 交通分析器（可选）
+# ----------------------------------------------------------------------------
 traffic_analyzer:
-  enabled: false
-  templates_path: /data/rvf/nfsroot/templates
-  events_path: /data/rvf/nfsroot/events
-  stationary_frames: 30
-  stationary_threshold: 0.005
-  abnormal_speed_std_threshold: 3.0
+  enabled: false                        # 是否启用交通分析器
+  templates_path: /data/rvf/nfsroot/templates   # 车道模板保存目录
+  events_path: /data/rvf/nfsroot/events         # 交通事件保存目录
+  stationary_frames: 30                 # 判定静止的帧窗口大小
+  stationary_threshold: 0.005           # 判定静止的位移阈值
+  abnormal_speed_std_threshold: 3.0     # 预留：当前无代码读取，保持存在
+  lane_count: 0                         # 指定车道数，0=按轨迹自动聚类（默认），>0 时强制按指定车道数分桶
 
-# 模型参数模板（所有摄像头共用此配置）
-# mlu_infer_device 由代码自动检测设备数量后轮询分配，无需手动指定
+# ----------------------------------------------------------------------------
+# 6. 模型参数（所有摄像头共用）
+# ----------------------------------------------------------------------------
+# 注：mlu_infer_device 由代码自动检测设备数量后轮询分配，无需手动指定
 model:
-  - {
-    det_class: 10,
-    det_stride: 3,
-    abandon_class: 3,
-    abandon_stride: 3
-    }
+  - {det_class: 10, det_stride: 3, abandon_class: 3, abandon_stride: 3}
 
+# ----------------------------------------------------------------------------
+# 7. 测试模式（仅 test_flag=true 时生效，单相机代替 device_params 配置）
+# ----------------------------------------------------------------------------
 test:
-  test_flag: false
-  camera_type: short
-  camera_direction: upstream
-  publish_img_topic: /test_img
-  publish_img_result: /test_ret
-  publish_fps: /test_fps
-  publish_img: true
-  draw_tracker: true
-  receive_radar_topic: /test_radar_data_tracker_Project
-  # Test mode input source (choose one):
-  #   1) video_path: set to mp4 file path to read from video file
-  #   2) receive_img_topic: set to ROS topic name to subscribe (e.g. from rosbag)
-  video_path: ""
-  receive_img_topic: /test
+  test_flag: false                       # true 进入测试模式
+  camera_type: short                     # 测试相机的焦距类型 (short/long)
+  camera_direction: upstream             # 测试相机的方向 (upstream/downstream)
+  publish_img_topic: /test_img           # 标注图发布 topic
+  publish_img_result: /test_ret          # 检测结果发布 topic
+  publish_fps: /test_fps                 # FPS 发布 topic
+  publish_img: true                      # 是否发布标注图
+  draw_tracker: true                     # 是否绘制跟踪框
+  receive_radar_topic: /test_radar_data_tracker_Project  # 雷达数据订阅 topic
+  video_path: ""                         # 视频文件路径（留空则用 topic）
+  receive_img_topic: /test               # 图像订阅 topic
 
-# Per-camera visualization config (non-test mode).
-# Only matching cameras will publish images and draw results.
-# Leave empty to disable all visualization (max performance).
-# Format: {direction: upstream, focal_type: short, publish_img: true, draw_tracker: true}
+# ----------------------------------------------------------------------------
+# 8. 按相机的可视化配置（非测试模式）
+# ----------------------------------------------------------------------------
+# 仅匹配 direction + focal_type 的相机生效；未匹配的相机不发布图像/不画框。
+# 格式: {direction: 方向, focal_type: 焦距, publish_img: 是否发布图, draw_tracker: 是否画框}
 camera_visual:
   - {direction: upstream, focal_type: short, publish_img: true, draw_tracker: true}
   - {direction: downstream, focal_type: short, publish_img: false, draw_tracker: true}
   - {direction: downstream, focal_type: long, publish_img: false, draw_tracker: true}
   - {direction: upstream, focal_type: long, publish_img: false, draw_tracker: true}
-
