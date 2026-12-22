@@ -23,6 +23,15 @@ struct YoloV8Box {
 
 using YoloV8BoxVec = std::vector<YoloV8Box>;
 
+// 每帧 letterbox 参数（pre 线程产出，随 InferResult 拷贝给 post 线程，
+// 避免共享成员被下一批覆盖——对齐 NVIDIA 的 nvidia_pparams 做法）
+struct AscendPreParams {
+    std::vector<std::pair<int, int>> txy;      // 每帧 letterbox 平移
+    std::vector<std::pair<float, float>> ratios; // 每帧缩放比
+    std::vector<int> src_w;                    // 每帧原图宽
+    std::vector<int> src_h;                    // 每帧原图高
+};
+
 class AclGlobalManager {
 private:
     static std::mutex mutex_;
@@ -97,6 +106,22 @@ private:
     int srcHeight_;
     std::vector<InferenceOutput> inferOutputs_;
 
+    // ===== batch 推理支持（动态 batch om）=====
+    // 设备端 batch 输入缓冲：N × 640×640×3（NHWC，RGB888，AIPP 静态 1/255）
+    void* batchImageBuf_ = nullptr;
+    size_t batchImageBufSize_ = 0;
+    // 主机端暂存：letterbox 后逐帧打包，一次性 H2D
+    std::vector<uint8_t> hostPack_;
+    // 每帧 letterbox 参数与原图尺寸（post 阶段按帧还原坐标）
+    std::vector<int> batch_src_w_;
+    std::vector<int> batch_src_h_;
+
+    // ===== 动态 batch 模型支持 =====
+    // om 输入为多输入（含 asc_dynamic_tensor）时为 true；modelMaxBatch_ 由
+    // 模型输入总大小 / 单帧大小 推得（如 --dynamic_batch_size=1,2,4,8 → 8）
+    bool isDynamicBatch_ = false;
+    int modelMaxBatch_ = 1;
+
     std::vector<std::pair<int, int>> txy_batch;
     std::vector<std::pair<float, float>> ratios_batch;
 
@@ -119,6 +144,11 @@ public:
     int Init(const std::string& model_path, int device_id = -1);
 
     void setDetectThresholds(float conf, float nms) { confThreshold_ = conf; nmsThreshold_ = nms; }
+    // 类别数（含 abandon 等 3 类模型）；仅影响后处理解析通道数（4+n），须与 om 一致
+    void setNumClass(int n) { if (n > 0) classNum_ = n; }
+    // 模型最大 batch（静态模型=1；动态 batch 模型=om 转换时的最大值，如 8）
+    int getModelMaxBatch() const { return modelMaxBatch_; }
+    bool isDynamicBatch() const { return isDynamicBatch_; }
 
     bool IsInitialized() const { return is_initialized_; }
     int GetDeviceId() const { return deviceId_; }
@@ -127,6 +157,16 @@ public:
     int Detect(const cv::Mat& image, YoloV8BoxVec& boxes, int index = 0);
     int DetectBatch(const std::vector<cv::Mat>& images,
                     std::vector<YoloV8BoxVec>& boxes_batch, int index = 0);
+
+    // ===== 流水线拆分接口（对齐 NVIDIA：pre 线程做 pre+forward，post 线程做后处理）=====
+    // 预处理 + 动态 batch 前向；letterbox 参数写入 pp（随 InferResult 拷贝给 post 线程）
+    int PreprocessAndForward(const std::vector<cv::Mat>& images,
+                             std::vector<InferenceOutput>& inferOutputs,
+                             AscendPreParams& pp, int index = 0);
+    // 后处理：从原始输出解析 + NMS + 按 pp 还原到原图坐标
+    int PostProcessFrom(const std::vector<InferenceOutput>& inferOutputs,
+                        int batch_n, const AscendPreParams& pp,
+                        std::vector<YoloV8BoxVec>& boxes_batch);
 
     void draw_result(cv::Mat& img, YoloV8BoxVec& result);
     void Release();
@@ -140,11 +180,15 @@ private:
     int pre_process_batch(const std::vector<cv::Mat>& images);
 
     int detect(std::vector<InferenceOutput>& inferOutputs, int index);
+    // 动态 batch 推理：batch_n 须为 om --dynamic_batch_size 列表中的值之一
+    int detect_batch(std::vector<InferenceOutput>& inferOutputs,
+                     int batch_n, int index);
 
     int post_process(const std::vector<InferenceOutput>& inferOutputs,
                      YoloV8BoxVec& boxes);
     int post_process_batch(const std::vector<InferenceOutput>& inferOutputs,
-                          std::vector<YoloV8BoxVec>& boxes_batch);
+                          std::vector<YoloV8BoxVec>& boxes_batch,
+                          int batch_n = 1);
 
     static float get_aspect_scaled_ratio(int src_w, int src_h, int dst_w, int dst_h, bool* alignWidth);
     void NMS(YoloV8BoxVec& dets, float nmsConfidence);

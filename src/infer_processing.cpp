@@ -25,6 +25,10 @@ using namespace std;
 
 void InferDet::processVideoFile(std::string video_path, int index) {
     LOG_INFO("processVideoFile thread running... video: %s", video_path.c_str());
+#if USE_ASCEND
+    // 视频模式下 camera_id 也用于全局抛洒物结果队列的路由
+    camera_id_ = index;
+#endif
 
     FFmpegVideoReader reader;
     if (!reader.open(video_path)) {
@@ -144,7 +148,15 @@ void InferDet::processVideoFile(std::string video_path, int index) {
             AbandonInputData input_abandon_data;
             input_abandon_data.im = frame.clone();
             input_abandon_data.data = res;
+#if USE_ASCEND
+            // 全局共享抛洒物模型：推入全局队列
+            if (g_enable_abandon) {
+                input_abandon_data.camera_id = camera_id_;
+                g_abandon_queue.Produce(std::move(input_abandon_data));
+            }
+#else
             abandonRecQueue.Produce(std::move(input_abandon_data));
+#endif
         }
 
         // Cache resized frame every 1 second (for montage) — before update() so callback has current frame
@@ -233,7 +245,12 @@ void InferDet::processVideoFile(std::string video_path, int index) {
             DetectorRetDatas abandon_data;
             //abandon_results.clear();
             while (true) {
+#if USE_ASCEND
+                if (!g_enable_abandon) { abandon_results.clear(); break; }
+                auto _abandon = g_abandon_result_queues[camera_id_].Consume(abandon_data);
+#else
                 auto _abandon = abandonResultQueue.Consume(abandon_data);
+#endif
                 if (!_abandon) break;
                 else abandon_results = abandon_data.data;
             }
@@ -375,6 +392,54 @@ int InferDet::processRadarCamera(int index){
                     bfd.img_time_sec = (double)(pkt->dts / 1000LL);
                     bfd.img_time_nsec = (double)((pkt->dts % 1000LL) * 1000000LL);
                     g_cam_frame_queues[camera_id_].Produce(std::move(bfd));
+                }
+            }
+        }).detach();
+    }
+#elif USE_ASCEND
+    // ASCEND 无 batch pipeline：SHM 读取线程逐路读帧，调用本相机 detector 单张推理，
+    // 组装 CameraResult 推入 g_result_queues，由 processResult 线程消费跟踪+发布。
+    if (use_shm) {
+        std::thread([this, index]() {
+            // 防御：camera_id_ 未设置或队列未初始化时丢弃帧并告警，避免越界写崩溃
+            if (camera_id_ < 0 || camera_id_ >= (int)g_result_queues.size()) {
+                LOG_ERROR("SHM reader: invalid camera_id_=%d (g_result_queues.size=%zu), frames will be dropped",
+                          camera_id_, g_result_queues.size());
+            }
+            while (ros::ok()) {
+                if (camera_id_ < 0 || camera_id_ >= (int)g_result_queues.size()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    continue;
+                }
+                void* data = nullptr;
+                int size = 0;
+                int result = shm_reader->nocopyRead((void**)&data, size);
+                if (result >= 0 && data) {
+                    auto* pkt = static_cast<ehawkeye::modules::common::packet*>(data);
+                    cv::Mat mat = cv::Mat(pkt->height, pkt->width, CV_8UC3, pkt->data).clone();
+#if USE_ASCEND
+                    if (g_ascend_batch_mode) {
+                        // batch 模式：帧推入全局攒批队列，由 batch_preprocess_thread 统一推理
+                        BatchFrameData bfd;
+                        bfd.mat = std::move(mat);
+                        bfd.camera_id = camera_id_;
+                        bfd.frame_width = bfd.mat.cols;
+                        bfd.frame_height = bfd.mat.rows;
+                        bfd.img_time_sec = (double)(pkt->dts / 1000LL);
+                        bfd.img_time_nsec = (double)((pkt->dts % 1000LL) * 1000000LL);
+                        bfd.receive_local_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+                        g_cam_frame_queues[camera_id_].Produce(std::move(bfd));
+                        continue;
+                    }
+#endif
+                    std::vector<DetectorRetData> dets = detector.inference(mat);
+                    CameraResult cr;
+                    cr.frame = mat;
+                    cr.detections = std::move(dets);
+                    cr.img_time_sec = (double)(pkt->dts / 1000LL);
+                    cr.img_time_nsec = (double)((pkt->dts % 1000LL) * 1000000LL);
+                    g_result_queues[camera_id_].Produce(std::move(cr));
                 }
             }
         }).detach();
@@ -535,6 +600,21 @@ else{
                 // 结果由 processResult 线程异步消费
                 continue;
             }
+#elif USE_ASCEND
+            if (g_ascend_batch_mode) {
+                // ASCEND batch 模式：帧推入全局攒批队列，由 batch_preprocess_thread 统一推理
+                BatchFrameData bfd;
+                bfd.mat = mat_receive.clone();
+                bfd.camera_id = camera_id_;
+                bfd.frame_width = mat_receive.cols;
+                bfd.frame_height = mat_receive.rows;
+                bfd.img_time_sec = img_time_sec;
+                bfd.img_time_nsec = img_time_nsec;
+                bfd.receive_local_ms = receive_local_ms;
+                g_cam_frame_queues[camera_id_].Produce(std::move(bfd));
+                // 结果由 processResult 线程异步消费
+                continue;
+            }
 #endif
             std::vector<DetectorRetData>  res = detector.inference(mat_receive);
             for (auto& obj : res) {
@@ -549,7 +629,15 @@ else{
                 AbandonInputData input_abandon_data;
                 input_abandon_data.im = mat_receive.clone();
                 input_abandon_data.data = res;
+#if USE_ASCEND
+                // 全局共享抛洒物模型：推入全局队列
+                if (g_enable_abandon) {
+                    input_abandon_data.camera_id = camera_id_;
+                    g_abandon_queue.Produce(std::move(input_abandon_data));
+                }
+#else
                 abandonRecQueue.Produce(std::move(input_abandon_data));
+#endif
             }
 
             // 进行图像质量检测
@@ -698,7 +786,12 @@ else{
                 DetectorRetDatas abandon_data;
                 // abandon_results.clear();
                 while(true){
+#if USE_ASCEND
+                    if (!g_enable_abandon) { abandon_results.clear(); break; }
+                    auto _abandon = g_abandon_result_queues[camera_id_].Consume(abandon_data);
+#else
                     auto _abandon = abandonResultQueue.Consume(abandon_data);
+#endif
                     if(!_abandon) break;
                     else abandon_results = abandon_data.data;  // 只有数据发过来了才更新，否则沿用.
                 }
@@ -774,9 +867,16 @@ cv::Scalar color = vehicle_colors[0];
 return 0;
 }
 
-#if USE_SOPHON || USE_RKNN || USE_NVIDIA
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA || USE_ASCEND
 void InferDet::processResult() {
     LOG_INFO("processResult thread running...");
+
+    // 防御：camera_id_ 未设置或队列未初始化时直接退出，避免 vector::operator[] 越界崩溃
+    if (camera_id_ < 0 || camera_id_ >= (int)g_result_queues.size()) {
+        LOG_ERROR("processResult: invalid camera_id_=%d (g_result_queues.size=%zu), thread exit",
+                  camera_id_, g_result_queues.size());
+        return;
+    }
 
     bytetrack_params params;
     bytetrack_yaml_parse(byte_track_config_file, params);
@@ -867,18 +967,17 @@ void InferDet::processResult() {
 #endif
         // 抛洒物检测
         rec_index++;
-#if USE_SOPHON || USE_RKNN
+#if USE_SOPHON || USE_RKNN || USE_ASCEND
         const bool abandon_enabled = g_enable_abandon;
 #elif USE_NVIDIA
         const bool abandon_enabled = g_nvidia_batch_mode ? g_enable_abandon : true;
-#else
-        const bool abandon_enabled = true;   // cambricon/ascend 常开（保持现状）
 #endif
         if (abandon_enabled && rec_index % abandon_rate == 0) {
             AbandonInputData input_abandon_data;
             input_abandon_data.im = img_src.clone();
             input_abandon_data.data = res;
-#if USE_SOPHON || USE_RKNN
+#if USE_SOPHON || USE_RKNN || USE_ASCEND
+            // 全局共享抛洒物模型：推入全局队列，由 abandon_infer_thread 统一推理
             input_abandon_data.camera_id = camera_id_;
             g_abandon_queue.Produce(std::move(input_abandon_data));
 #elif USE_NVIDIA
@@ -888,17 +987,29 @@ void InferDet::processResult() {
             } else {
                 abandonRecQueue.Produce(std::move(input_abandon_data));
             }
-#else
-            abandonRecQueue.Produce(std::move(input_abandon_data));
 #endif
         }
 
-        // 雷达数据
+        // 雷达数据：消费并将投影点换算成像素坐标，随本帧一起发布绘制
+        std::vector<cv::Point> radar_points;
         {
             infer_nodelet::RadarTrackObjectProject::ConstPtr msg_track;
             auto t_ = trackQueue[camera_id_].Consume(msg_track);
+            static int s_radar_dbg = 0;
+            if ((++s_radar_dbg % 30) == 1)
+                LOG_DEBUG("[radar-debug] cam=%d got=%d objects=%zu", camera_id_, t_, t_ ? msg_track->objects.size() : 0);
             if (t_) {
                 lost_radar_count = 0;
+                for (const auto& obj : msg_track->objects) {
+                    float x = (camera_type == "long")
+                        ? obj.x_pixel_norm_long * img_src.cols
+                        : obj.x_pixel_norm_short * img_src.cols;
+                    float y = (camera_type == "long")
+                        ? obj.y_pixel_norm_long * img_src.rows
+                        : obj.y_pixel_norm_short * img_src.rows;
+                    if (x > 0 && y > 0 && std::isfinite(x) && std::isfinite(y))
+                        radar_points.emplace_back((int)x, (int)y);
+                }
             } else {
                 lost_radar_count++;
                 if (lost_radar_count == 1000 && camera_direction != "" && camera_type != "") {
@@ -1020,15 +1131,15 @@ void InferDet::processResult() {
             tracker_msg.objects.push_back(single_msg);
         }
 
-        // 添加抛洒物
+	// 添加抛洒物
         {
             DetectorRetDatas abandon_data;
             while (true) {
-#if USE_SOPHON || USE_RKNN
-                if (!g_enable_abandon) { abandon_results.clear(); break; }
-                auto _abandon = g_abandon_result_queues[camera_id_].Consume(abandon_data);
-#elif USE_NVIDIA
                 bool _abandon = false;
+#if USE_SOPHON || USE_RKNN || USE_ASCEND
+                if (!g_enable_abandon) { abandon_results.clear(); break; }
+                _abandon = g_abandon_result_queues[camera_id_].Consume(abandon_data);
+#elif USE_NVIDIA
                 if (g_nvidia_batch_mode) {
                     if (!g_enable_abandon) { abandon_results.clear(); break; }
                     _abandon = g_abandon_result_queues[camera_id_].Consume(abandon_data);
@@ -1038,8 +1149,6 @@ void InferDet::processResult() {
                     abandon_results = abandon_data.data;
                     continue;
                 }
-#else
-                auto _abandon = abandonResultQueue.Consume(abandon_data);
 #endif
                 if (!_abandon) break;
                 else abandon_results = abandon_data.data;
@@ -1099,6 +1208,7 @@ void InferDet::processResult() {
             pub_slot_.frame = img_src.clone();
             pub_slot_.stracks = output_stracks;
             pub_slot_.abandon_results = abandon_results;
+            pub_slot_.radar_points = std::move(radar_points);
             pub_slot_.ready = true;
         }
 
@@ -1264,13 +1374,14 @@ void InferDet::drawRoiBox(cv::Mat& img) {
 #endif
 }
 
-#if USE_SOPHON || USE_RKNN || USE_NVIDIA
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA || USE_ASCEND
 void InferDet::publishThread() {
     LOG_INFO("publishThread running...");
     while (ros::ok()) {
         cv::Mat frame;
         std::vector<STrack> stracks;
         std::vector<DetectorRetData> abandon_results;
+        std::vector<cv::Point> radar_points;
         bool has_data = false;
         {
             std::lock_guard<std::mutex> lock(pub_slot_.mtx);
@@ -1278,6 +1389,7 @@ void InferDet::publishThread() {
                 frame = pub_slot_.frame.clone();
                 stracks = pub_slot_.stracks;
                 abandon_results = pub_slot_.abandon_results;
+                radar_points = pub_slot_.radar_points;
                 pub_slot_.ready = false;
                 has_data = true;
             }
@@ -1291,6 +1403,17 @@ void InferDet::publishThread() {
 
         drawRoiBox(draw_img);
         cv::Rect roi_rect = getRoiRect(draw_img);
+
+        // 画雷达投影点
+        static int s_radar_pub_dbg = 0;
+        if ((++s_radar_pub_dbg % 30) == 1) {
+            LOG_DEBUG("[radar-pub] cam=%d pole=%s dir=%s type=%s npts=%zu", camera_id_, pole_name.c_str(), camera_direction.c_str(), camera_type.c_str(), radar_points.size());
+            for (size_t i = 0; i < radar_points.size() && i < 8; ++i)
+                LOG_DEBUG("[radar-pt] cam=%d pt=%d (%d,%d) img=%dx%d", camera_id_, (int)i, radar_points[i].x, radar_points[i].y, draw_img.cols, draw_img.rows);
+        }
+        for (auto& pt : radar_points) {
+            cv::circle(draw_img, pt, 11, cv::Scalar(0, 0, 255), -1);
+        }
 
         // Draw tracker visualization
         if (draw_tracker) {
@@ -1358,3 +1481,4 @@ void InferDet::publishThread() {
     }
 }
 #endif
+

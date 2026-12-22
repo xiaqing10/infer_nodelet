@@ -75,9 +75,9 @@ class VehicleColorDetector {
 public:
     VehicleColorDetector() {}
     ~VehicleColorDetector() {
-        if (context) context->destroy();
-        if (engine) engine->destroy();
-        if (runtime) runtime->destroy();
+        if (context) delete context;
+        if (engine) delete engine;
+        if (runtime) delete runtime;
         if (stream) cudaStreamDestroy(stream);
         // 正确释放GPU显存
         if (buffers[0]) cudaFree(buffers[0]);

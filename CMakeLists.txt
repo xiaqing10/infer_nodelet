@@ -11,7 +11,7 @@ set(ROS_PACKGE_SOURCE_DIR       "${CMAKE_SOURCE_DIR}")
 # Platform selection
 option(USE_CAMBRICON "Build with Cambricon MLU backend" OFF)
 option(USE_SOPHON "Build with Sophon TPU backend" OFF)
-option(USE_ASCEND "Build with Ascend NPU backend" OFF)
+option(USE_ASCEND "Build with Ascend NPU backend" ON)
 option(USE_NVIDIA "Build with NVIDIA TensorRT backend" OFF)
 option(USE_RKNN "Build with Rockchip RKNN backend" OFF)
 
@@ -58,18 +58,20 @@ endif()
 
 include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(${PROJECT_SOURCE_DIR}/include/shm)
-link_directories(${PROJECT_SOURCE_DIR}/infer_mlu_lib/3rd/shm /home/files/rvf/lib)
+link_directories(/home/files/rvf/lib)
 
 # SHM (shared memory) support
-option(USE_SHM "Enable SHM (shared memory) support" OFF)
+# 用工程内 src/shm/shmmem.cpp 源码实现，不再依赖外部 libshm.so
+option(USE_SHM "Enable SHM (shared memory) support" ON)
 if(USE_SHM)
     add_definitions(-DUSE_SHM=1)
     include_directories(${PROJECT_SOURCE_DIR}/include/shm)
-link_directories(${PROJECT_SOURCE_DIR}/infer_mlu_lib/3rd/shm /home/files/rvf/lib)
-    set(SHM_LIBS shm)
-    message(STATUS "SHM support enabled")
+    set(SHM_LIBS "")                                    # 移除 libshm.so 链接
+    set(SHM_SRC ${PROJECT_SOURCE_DIR}/src/shm/shmmem.cpp)
+    message(STATUS "SHM support enabled (built-in src/shm/shmmem.cpp)")
 else()
     set(SHM_LIBS "")
+    set(SHM_SRC "")
     message(STATUS "SHM support disabled")
 endif()
 
@@ -187,8 +189,13 @@ list(REMOVE_ITEM sophon_srcs
     "${PROJECT_SOURCE_DIR}/src/sophon/test_pipeline.cpp"
 )
 
+# 排除 NVIDIA 测试程序（独立的 main，避免编入 infer_nodelet 库）
+list(REMOVE_ITEM nvidia_srcs
+    "${PROJECT_SOURCE_DIR}/src/nvidia/test_shm_nvidia.cpp"
+)
+
 if(USE_CAMBRICON)
-    add_library(infer_nodelet ${CN_TOOLS_DIR}/check.cpp ${CN_TOOLS_DIR}/Timer.cpp ${CN_INFERENCE_DIR}/Net.cc ${native_srcs} ${cambricon_srcs})
+    add_library(infer_nodelet ${CN_TOOLS_DIR}/check.cpp ${CN_TOOLS_DIR}/Timer.cpp ${CN_INFERENCE_DIR}/Net.cc ${native_srcs} ${cambricon_srcs} ${SHM_SRC})
     add_dependencies(infer_nodelet ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
     target_link_libraries(infer_nodelet ${catkin_LIBRARIES})
     target_link_libraries(infer_nodelet cv_bridge)
@@ -196,29 +203,27 @@ if(USE_CAMBRICON)
 endif()
 
 if(USE_SOPHON)
-    add_library(infer_nodelet ${native_srcs} ${sophon_srcs})
+    add_library(infer_nodelet ${native_srcs} ${sophon_srcs} ${SHM_SRC})
     add_dependencies(infer_nodelet ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
     target_link_libraries(infer_nodelet ${catkin_LIBRARIES})
     target_link_libraries(infer_nodelet cv_bridge)
     target_link_libraries(infer_nodelet ${OPENCV_LIBS} ${BM_LIBS} ${JPU_LIBS} ${SHM_LIBS} -lpthread -lavcodec -lavformat -lavutil -lswscale jsoncpp)
 
     if(USE_SHM)
-        add_executable(test_simple src/sophon/test_simple.cpp ${sophon_srcs})
+        add_executable(test_simple src/sophon/test_simple.cpp ${sophon_srcs} ${SHM_SRC})
         add_dependencies(test_simple ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
         target_link_libraries(test_simple ${catkin_LIBRARIES} roscpp roscpp_serialization rosconsole cv_bridge)
         target_link_libraries(test_simple ${OPENCV_LIBS} ${BM_LIBS} ${JPU_LIBS} -lpthread -lavcodec -lavformat -lavutil -lrt)
-        target_link_libraries(test_simple shm)
 
-        add_executable(test_pipeline src/sophon/test_pipeline.cpp src/sophon/detector_sophon.cpp src/sophon/ff_decode_sophon.cpp src/sophon/resnet_sophon.cpp src/bytetrack.cpp src/strack.cpp src/kalmanfilter.cpp src/lapjv.cpp)
+        add_executable(test_pipeline src/sophon/test_pipeline.cpp src/sophon/detector_sophon.cpp src/sophon/ff_decode_sophon.cpp src/sophon/resnet_sophon.cpp src/bytetrack.cpp src/strack.cpp src/kalmanfilter.cpp src/lapjv.cpp ${SHM_SRC})
         add_dependencies(test_pipeline ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
         target_link_libraries(test_pipeline ${catkin_LIBRARIES} roscpp roscpp_serialization rosconsole cv_bridge)
         target_link_libraries(test_pipeline ${OPENCV_LIBS} ${BM_LIBS} ${JPU_LIBS} -lpthread -lavcodec -lavformat -lavutil -lrt)
-        target_link_libraries(test_pipeline shm)
     endif()
 endif()
 
 if(USE_ASCEND)
-    add_library(infer_nodelet ${native_srcs} ${ascend_srcs})
+    add_library(infer_nodelet ${native_srcs} ${ascend_srcs} ${SHM_SRC})
     add_dependencies(infer_nodelet ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
     target_link_libraries(infer_nodelet ${catkin_LIBRARIES})
     target_link_libraries(infer_nodelet cv_bridge)
@@ -226,31 +231,37 @@ if(USE_ASCEND)
 endif()
 
 if(USE_NVIDIA)
-    add_library(infer_nodelet ${native_srcs} ${nvidia_srcs})
+    add_library(infer_nodelet ${native_srcs} ${nvidia_srcs} ${SHM_SRC})
     add_dependencies(infer_nodelet ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
     target_link_libraries(infer_nodelet ${catkin_LIBRARIES})
     target_link_libraries(infer_nodelet cv_bridge)
     target_link_libraries(infer_nodelet ${OPENCV_LIBS} ${NVIDIA_LIBS} ${SHM_LIBS} -lpthread -lavcodec -lavformat -lavutil -lswscale jsoncpp)
+
+    if(USE_SHM)
+        add_executable(test_shm_nvidia src/nvidia/test_shm_nvidia.cpp ${SHM_SRC})
+        add_dependencies(test_shm_nvidia ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+        target_link_libraries(test_shm_nvidia ${catkin_LIBRARIES} roscpp)
+        target_link_libraries(test_shm_nvidia -lpthread -lrt)
+    endif()
 endif()
 
 if(USE_RKNN)
-    add_library(infer_nodelet ${native_srcs} ${rknn_srcs})
+    add_library(infer_nodelet ${native_srcs} ${rknn_srcs} ${SHM_SRC})
     add_dependencies(infer_nodelet ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
     target_link_libraries(infer_nodelet ${catkin_LIBRARIES})
     target_link_libraries(infer_nodelet cv_bridge)
     target_link_libraries(infer_nodelet ${OPENCV_LIBS} ${RKNN_LIBS} ${SHM_LIBS} -lpthread -lavcodec -lavformat -lavutil -lswscale jsoncpp)
 
     if(USE_SHM)
-        add_executable(test_shm src/rknn/test_shm.cpp)
+        add_executable(test_shm src/rknn/test_shm.cpp ${SHM_SRC})
         add_dependencies(test_shm ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
         target_link_libraries(test_shm ${catkin_LIBRARIES} roscpp)
         target_link_libraries(test_shm ${OPENCV_LIBS} -lpthread -lrt)
-        target_link_libraries(test_shm shm)
     endif()
 endif()
 
 if(USE_SHM)
-    target_link_libraries(infer_nodelet shm)
+    # SHM 实现已通过 ${SHM_SRC}(src/shm/shmmem.cpp) 编译进 infer_nodelet，无需再链接 libshm.so
 endif()
 
 
@@ -299,11 +310,6 @@ install(FILES infer_mlu_lib/3rd/neuware/lib64/libcnrt.so infer_mlu_lib/3rd/neuwa
   infer_mlu_lib/3rd/opencv/lib/libopencv_core.so.3.4 infer_mlu_lib/3rd/opencv/lib/libopencv_imgcodecs.so.3.4
   infer_mlu_lib/3rd/opencv/lib/libopencv_imgproc.so.3.4
   infer_mlu_lib/3rd/opencv/lib/libopencv_highgui.so.3.4 infer_mlu_lib/3rd/opencv/lib/libopencv_videoio.so.3.4
-  DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
-)
-endif()
-if(USE_SHM)
-install(FILES infer_mlu_lib/3rd/shm/libshm.so
   DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
 )
 endif()

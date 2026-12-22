@@ -6,7 +6,7 @@
 #include <memory>
 #include <atomic>
 
-#include "shm/futex.h"
+#include "toolkit/futex.h"
 
 namespace ehawkeye {
 namespace modules  {
@@ -44,6 +44,7 @@ public:
     int readByIndex(void* data, int size, int index);
     int nocopyRead(void** data, int& size);
     int nocopyRead(void** data, int& size, int index);
+    int wakeup();   ///< 唤醒阻塞中的消费者（退出时解除等待）
 
     std::string& path() { return this->name; }
 

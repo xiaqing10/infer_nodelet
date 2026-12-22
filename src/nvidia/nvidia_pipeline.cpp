@@ -105,46 +105,85 @@ int NvidiaPipeline::preprocessAndForward(
     }
     auto t_fwd = std::chrono::steady_clock::now();
 
-    ret = detector_.forward();
+    // 双缓冲流水线：pre_process 已把当前批 letterbox 写入一个槽位，
+    // 此期间 GPU 正在推理上一批。现在同步等待上一批 GPU 完成，使其输出就绪。
+    ret = detector_.sync_batch();
     if (ret != 0) {
-        LOG_ERROR("[nvidia] forward failed");
+        LOG_ERROR("[nvidia] sync_batch failed");
+        return ret;
+    }
+
+    // 首个 batch：没有上一批可产出，仅提交当前批并缓存其元数据，返回空 result。
+    if (!has_prev_) {
+        ret = detector_.submit_batch();
+        if (ret != 0) {
+            LOG_ERROR("[nvidia] submit_batch failed");
+            return ret;
+        }
+        prev_batch_ = batch_frames;
+        has_prev_ = true;
+
+        result.batch_size = 0;
+        result.frames.clear();
+        result.camera_ids.clear();
+        result.detections.clear();
+        g_nvidia_timing.count++;
+        g_nvidia_timing.frames += 0;
+        g_nvidia_timing.pre_ms += std::chrono::duration<double, std::milli>(t_fwd - t_pre).count();
+        g_nvidia_timing.forward_ms += 0.0;
+        g_nvidia_timing.last_pre_ms = std::chrono::duration<double, std::milli>(t_fwd - t_pre).count();
+        g_nvidia_timing.last_forward_ms = 0.0;
+        g_nvidia_timing.last_batch = n;
+        return 0;
+    }
+
+    // 产出上一批的检测中间数据（pparams + 原始输出），随 result 传给 post 线程。
+    // 必须在 submit_batch(当前批) 之前完成，避免当前批 d2h 覆盖上一批输出。
+    detector_.export_batch_data(result.nvidia_pparams, result.nvidia_output);
+
+    // 提交当前批（异步，h2d+enqueue+d2h 排队返回，不阻塞），与下一次 letterbox 重叠。
+    ret = detector_.submit_batch();
+    if (ret != 0) {
+        LOG_ERROR("[nvidia] submit_batch failed");
         return ret;
     }
     auto t_end = std::chrono::steady_clock::now();
 
-    // 立即导出本 batch 的中间数据到 result，随队列传给 post 线程。
-    // 必须在 forward 之后、下一个 batch 的 pre_process 覆盖共享缓冲之前完成。
-    detector_.export_batch_data(result.nvidia_pparams, result.nvidia_output);
+    // 上一批元数据构建 result。
+    int pn = (int)prev_batch_.size();
+    result.frames.resize(pn);
+    result.camera_ids.resize(pn);
+    result.img_time_secs.resize(pn);
+    result.img_time_nsecs.resize(pn);
+    result.receive_local_ms_list.resize(pn);
+    result.roi_parent_slots.resize(pn);
+    result.roi_offset_xs.resize(pn);
+    result.roi_offset_ys.resize(pn);
+    result.batch_size = pn;
+    result.detections.clear();
+
+    for (int i = 0; i < pn; i++) {
+        result.frames[i] = prev_batch_[i].mat;
+        result.camera_ids[i] = prev_batch_[i].camera_id;
+        result.img_time_secs[i] = prev_batch_[i].img_time_sec;
+        result.img_time_nsecs[i] = prev_batch_[i].img_time_nsec;
+        result.receive_local_ms_list[i] = prev_batch_[i].receive_local_ms;
+        result.roi_parent_slots[i] = prev_batch_[i].roi_parent_slot;
+        result.roi_offset_xs[i] = prev_batch_[i].roi_offset_x;
+        result.roi_offset_ys[i] = prev_batch_[i].roi_offset_y;
+    }
+
+    // 缓存当前批元数据，供下一次调用产出。
+    prev_batch_ = batch_frames;
+    has_prev_ = true;
 
     g_nvidia_timing.count++;
-    g_nvidia_timing.frames += n;
+    g_nvidia_timing.frames += pn;
     g_nvidia_timing.pre_ms += std::chrono::duration<double, std::milli>(t_fwd - t_pre).count();
     g_nvidia_timing.forward_ms += std::chrono::duration<double, std::milli>(t_end - t_fwd).count();
     g_nvidia_timing.last_pre_ms = std::chrono::duration<double, std::milli>(t_fwd - t_pre).count();
     g_nvidia_timing.last_forward_ms = std::chrono::duration<double, std::milli>(t_end - t_fwd).count();
-    g_nvidia_timing.last_batch = n;
-
-    result.frames.resize(n);
-    result.camera_ids.resize(n);
-    result.img_time_secs.resize(n);
-    result.img_time_nsecs.resize(n);
-    result.receive_local_ms_list.resize(n);
-    result.detections.clear();
-    result.batch_size = n;
-    result.roi_parent_slots.resize(n);
-    result.roi_offset_xs.resize(n);
-    result.roi_offset_ys.resize(n);
-
-    for (int i = 0; i < n; i++) {
-        result.frames[i] = std::move(batch_frames[i].mat);
-        result.camera_ids[i] = batch_frames[i].camera_id;
-        result.img_time_secs[i] = batch_frames[i].img_time_sec;
-        result.img_time_nsecs[i] = batch_frames[i].img_time_nsec;
-        result.receive_local_ms_list[i] = batch_frames[i].receive_local_ms;
-        result.roi_parent_slots[i] = batch_frames[i].roi_parent_slot;
-        result.roi_offset_xs[i] = batch_frames[i].roi_offset_x;
-        result.roi_offset_ys[i] = batch_frames[i].roi_offset_y;
-    }
+    g_nvidia_timing.last_batch = pn;
 
     return 0;
 }

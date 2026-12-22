@@ -237,8 +237,9 @@ d.label = box.class_id + 1;
 #elif USE_ASCEND
 
 void Detector::init(std::string model, int device_id, int num_class, int stride) {
-    (void)num_class;
     (void)stride;
+    // 类别数必须传入检测器（此前被忽略，abandon 3 类模型按 10 类解析导致框错乱）
+    yolo_det.setNumClass(num_class);
     yolo_det.Init(model, device_id);
 }
 

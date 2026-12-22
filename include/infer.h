@@ -45,6 +45,9 @@
 #include "nvidia/vehicle_color.hpp"
 #include "nvidia/nvidia_pipeline.hpp"
 #endif
+#if USE_ASCEND
+#include "ascend/ascend_pipeline.hpp"
+#endif
 #include "shm/shmmem.h"
 #include "shm/packet.h"
 using namespace cv;
@@ -97,14 +100,22 @@ struct AbandonInputData{
 };
 
 // 全局 batch pipeline 接口（平台无关）
-#if USE_SOPHON || USE_RKNN || USE_NVIDIA
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA || USE_ASCEND
 inline std::unique_ptr<BatchPipeline> g_pipeline;
+// ASCEND 多实例：pipeline_num 个独立 pipeline（各自模型+context，分摊 AI Core）
+inline std::vector<std::unique_ptr<BatchPipeline>> g_pipelines;
 inline SafeQueue<InferResult, 2> g_post_queue;
-inline std::vector<SafeQueue<CameraResult, 2>> g_result_queues;
 // RKNN 统一队列：4路摄像头推帧，3个推理线程消费
 inline SafeQueue<BatchFrameData, 30> g_infer_queue;
 // Sophon 仍使用 per-camera 队列；容量 2 以吸收 pre_thread 攒批等待期间的输入帧，同时降低图像积压延迟
 inline std::vector<SafeQueue<BatchFrameData, 2>> g_cam_frame_queues;
+#endif
+
+// 每路相机的推理结果队列（帧+检测结果），由 processResult 线程消费。
+// batch 平台（SOPHON/RKNN/NVIDIA）由 batch post 线程推入；
+// ASCEND（无 batch pipeline）由 processRadarCamera 的 SHM 读取线程推入。
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA || USE_ASCEND
+inline std::vector<SafeQueue<CameraResult, 2>> g_result_queues;
 #endif
 
 // per-camera ROI 配置（按 camera_id = infer_params 索引）。
@@ -121,6 +132,14 @@ struct CameraRoiConfig {
 #if USE_NVIDIA
 // NVIDIA batch 模式开关（运行时配置）：false=单路同步，true=镜像 SOPHON 的 batch 流水线
 inline bool g_nvidia_batch_mode = false;
+#elif USE_ASCEND
+// ASCEND batch 模式开关（运行时配置 batch_mode）：false=每路单帧并行推理（现状），
+// true=全局共享动态 batch pipeline（参照 NVIDIA 方式，模型需以 --dynamic_batch_size 转换）
+inline bool g_ascend_batch_mode = false;
+// ASCEND batch 模式的目标 batch 大小（须为 om 转换时 --dynamic_batch_size 列表中的值之一）
+inline int g_ascend_batch_size = 4;
+// ASCEND batch 模式的 pipeline 实例数（各自模型+context 分摊 AI Core，默认 1）
+inline int g_ascend_pipeline_num = 1;
 // per-camera ROI 配置表（索引 = camera_id，在 infer_nodelet 构建 infer_params 后填充）
 inline std::vector<CameraRoiConfig> g_camera_roi;
 // 逐环节每路帧计数（用于定位帧在哪一环丢失）：input=进入相机队列, pre=pre_thread取到, post=分发到结果队列
@@ -137,7 +156,46 @@ inline std::string g_roi_save_path = "/tmp/";
 inline bool g_enable_abandon = false;
 inline bool g_enable_color = false;
 
-#if USE_SOPHON || USE_RKNN || USE_NVIDIA
+// 抛洒物参考帧差分（实验，Sophon 平台 abandon_infer_thread 使用）。
+// 检测路面新出现的静止物（覆盖未知/罕见类：轮胎/树枝/泡沫等），与封闭类别模型互补。
+// 由 infer_nodelet.cpp onInit 依 yaml 配置赋值。
+inline bool   g_abandon_diff_enable         = false;   // 总开关（默认关，避免未调参时引入虚警）
+inline float  g_abandon_diff_scale          = 0.5f;    // 降采样系数
+inline int    g_abandon_diff_thresh         = 25;      // 差分二值化阈值
+inline int    g_abandon_diff_erode          = 1;       // 形态学开运算核半径（去噪）
+inline int    g_abandon_diff_dilate         = 3;       // 形态学闭运算核半径（连接碎块）
+inline float  g_abandon_diff_match_iou      = 0.4f;    // 候选框跨轮匹配 IoU
+inline int    g_abandon_diff_confirm_frames = 3;       // 静止确认最少出现轮数
+inline float  g_abandon_diff_confirm_time_sec = 3.0f;  // 静止确认最少持续秒数
+inline float  g_abandon_diff_drift_threshold  = 0.01f; // 配准失败判定（位移占比阈值）
+inline float  g_abandon_diff_refresh_sec      = 300.0f;// 参考帧刷新周期（秒）
+inline float  g_abandon_diff_refresh_foreground_ratio = 0.02f; // 前景率低于该值用当前帧刷新参考帧
+inline int    g_abandon_diff_area_min       = 200;     // 候选框最小面积（原图坐标）
+inline int    g_abandon_diff_area_max       = 300000;  // 候选框最大面积（原图坐标）
+inline bool   g_abandon_diff_save_img       = true;    // 是否保存差分圈框图
+inline std::string g_abandon_diff_save_path = "/data/rvf/infer_data/abandon_diff/"; // 保存目录
+
+// 抛洒物差分的每路多边形 ROI（索引 = camera_id，在 infer_nodelet onInit 填充）。
+// 归一化坐标 0~1（相对帧宽高），仅在多边形内做差分，用于排除天空/树线/路边护栏等。
+struct AbandonDiffRoi {
+    bool has_cfg = false;                 // 该相机是否在 abandon_diff_roi 列表中显式配置
+    bool enabled = false;                 // 是否启用该路多边形 ROI
+    std::vector<std::pair<float, float>> points;  // 多边形顶点 (x_norm, y_norm)
+};
+inline std::vector<AbandonDiffRoi> g_abandon_diff_roi;
+
+// 每路相机的车道模板 JSON 完整路径（索引 = camera_id，infer_nodelet 填充），
+// 供"轨迹自动 ROI"在无手动配置时据此构建路面多边形。空串表示无模板。
+inline std::vector<std::string> g_abandon_diff_roi_template_path;
+
+// 抛洒物差分"轨迹自动 ROI"：默认开。为每路相机从车道模板 JSON
+// （<templates_path>/<pole>_<type>_<dir>.json）自动构建路面多边形，
+// 无手动 abandon_diff_roi 配置时使用；有手动配置则优先手动。
+inline bool g_abandon_diff_roi_auto = true;
+// 车道模板根目录（由 traffic_analyzer/templates_path 配置，nodelet 启动时设置）。
+inline std::string g_templates_path = "/data/rvf/nfsroot/templates";
+
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA || USE_ASCEND
 // 全局共享的颜色分类与抛洒物模型（每路不再各自加载一份）
 #if USE_SOPHON
 using GlobalColorModel = RESNET;
@@ -146,9 +204,11 @@ using GlobalColorModel = RknnColorClassifier;
 #elif USE_NVIDIA
 using GlobalColorModel = VehicleColorDetector;
 #endif
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA
 inline std::unique_ptr<GlobalColorModel> g_color_model;
 inline SafeQueue<ModelInputData, 64> g_color_queue;
 inline std::vector<SafeQueue<VehicleColorResult, 3>> g_color_result_queues;
+#endif
 inline std::unique_ptr<Detector> g_abandon_model;
 inline SafeQueue<AbandonInputData, 16> g_abandon_queue;
 inline std::vector<SafeQueue<DetectorRetDatas, 3>> g_abandon_result_queues;
@@ -199,7 +259,7 @@ public:
     void drawRoiBox(cv::Mat& img);
     // 计算当前相机的 ROI 检测区域矩形（与 drawRoiBox 一致，供颜色判定复用）
     cv::Rect getRoiRect(const cv::Mat& img);
-#if USE_SOPHON || USE_RKNN || USE_NVIDIA
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA || USE_ASCEND
     void processResult();
     void publishThread();
 #endif
@@ -283,6 +343,7 @@ private:
         cv::Mat frame;
         std::vector<STrack> stracks;
         std::vector<DetectorRetData> abandon_results;
+        std::vector<cv::Point> radar_points;  // 本帧待绘制的雷达投影点（像素坐标）
         bool ready = false;
         std::mutex mtx;
     };
@@ -310,11 +371,11 @@ inline std::vector<SafeQueue<infer_nodelet::RadarTrackObjectProject::ConstPtr, 3
 #if USE_RKNN
 void rknn_infer_thread(int core_id);
 #endif
-#if USE_SOPHON || USE_NVIDIA
-void batch_preprocess_thread(int batch_size, int max_full);
+#if USE_SOPHON || USE_NVIDIA || USE_ASCEND
+void batch_preprocess_thread(int batch_size, int max_full, int pipeline_idx = 0);
 void batch_postprocess_thread();
 #endif
-#if USE_SOPHON || USE_RKNN || USE_NVIDIA
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA || USE_ASCEND
 void color_infer_thread();
 void abandon_infer_thread();
 #endif

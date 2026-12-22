@@ -12,6 +12,9 @@
 #if USE_NVIDIA
 #include "nvidia/detector_nvidia.hpp"
 #endif
+#if USE_ASCEND
+#include "ascend/detector_ascend.hpp"
+#endif
 
 // Forward-declare: full definition in detector.hpp
 struct DetectorRetData;
@@ -68,6 +71,12 @@ struct InferResult {
     std::vector<PreParam> nvidia_pparams;
     std::vector<float> nvidia_output;
 #endif
+    // ASCEND 中间结果：pre 线程产出（原始输出零拷贝移交 shared_ptr），post 线程消费。
+    // 支持按合法 batch 值分块推理：ascend_outputs 与 ascend_chunk_sizes 对齐，
+    // ascend_pparams 与总帧数对齐。
+    std::vector<InferenceOutput> ascend_outputs;
+    AscendPreParams ascend_pparams;
+    std::vector<int> ascend_chunk_sizes;
 };
 
 // 平台无关的 batch 流水线接口

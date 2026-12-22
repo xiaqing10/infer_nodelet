@@ -75,6 +75,10 @@ public:
     * @return AclLiteError ACLLITE_OK: Inference successfully
     * Other: Inference failed
     */
+public:
+    // 动态 batch 模型：设置当前推理的 batch size（非动态模型调用会失败但不影响执行）。
+    // 须在 CreateInput 之后、Execute 之前调用。
+    AclLiteError SetDynamicBatchSize(uint64_t batchSize);
     AclLiteError Execute(std::vector<InferenceOutput>& inferOutputs,
                          void *data, uint32_t size, uint32_t batchsize = 0);
     /**
@@ -97,7 +101,6 @@ public:
     void DestroyInput();
 
 private:
-    int SetDynamicBatchSize(uint64_t batchSize);
     AclLiteError LoadModelFromFile(const std::string& modelPath);
     AclLiteError LoadModelFromMem();
     AclLiteError SetDesc();

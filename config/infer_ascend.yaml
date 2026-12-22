@@ -14,8 +14,8 @@ use_shm: false
 # ----------------------------------------------------------------------------
 # 2. 模型文件路径（OM 模型）
 # ----------------------------------------------------------------------------
-det_engine_name: /home/files/rvf/share/infer_nodelet/model/yolov8n.om
-abandon_engine_name: /home/files/rvf/share/infer_nodelet/model/abandon.om
+det_engine_name: /home/files/rvf/share/infer_nodelet/model/ms-det-batch-310P3.om
+abandon_engine_name: /home/files/rvf/share/infer_nodelet/model/cons-spill-det-310P3.om
 
 # ----------------------------------------------------------------------------
 # 3. 检测 / 后处理阈值
@@ -25,7 +25,15 @@ abandon_engine_name: /home/files/rvf/share/infer_nodelet/model/abandon.om
 conf_threshold: 0.35
 nms_threshold: 0.45
 # abandon_rate: 抛洒物检测频率（每 abandon_rate 帧做一次抛洒物检测）
-abandon_rate: 6
+# enable_abandon_detect: 是否启用抛洒物检测（默认 false；开启后每路额外加载 1 个抛洒物模型）
+# batch_mode: 是否启用全局动态 batch 推理（默认 false=每路单帧并行）；batch_size 须为转换列表中的值之一
+batch_mode: true
+batch_size: 8
+pipeline_num: 1
+
+enable_abandon_detect: true
+
+abandon_rate: 15
 # min_points_len: 轨迹保存的最小长度（点数）
 min_points_len: 40
 

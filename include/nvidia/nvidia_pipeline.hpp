@@ -37,6 +37,11 @@ private:
     YoloV8_det detector_;
     int num_labels_ = 10;
 
+    // 双缓冲流水线：本批结果对应"上一批"（GPU 推理当前批时，CPU 已处理下一批）。
+    // 保存上一批的元数据（帧/相机/时间戳/ROI 槽位），供本批调用时产出 result。
+    std::vector<BatchFrameData> prev_batch_;
+    bool has_prev_ = false;
+
     // ROI 放大检测增强（方案A：ROI 抠图混入同一 batch）。
     // roi_enabled_ = 批内任一相机在 camera_roi 中启用 ROI（roi_active），
     // 用于门控"主图+ROI 合并去重"；ROI 本身完全按相机单独配置（g_camera_roi）。

@@ -138,11 +138,18 @@ namespace infer_ns {
                 bool ta_enabled = false;
                 nh.param("traffic_analyzer/enabled", ta_enabled, false);
                 infer_node->traffic_analyzer.setEnabled(ta_enabled);
+                // 无论 traffic_analyzer 是否启用，都记录车道模板目录，
+                // 供抛洒物"轨迹自动 ROI"读取（其依赖已学习的车道模板 JSON）。
+                {
+                    std::string tp;
+                    nh.param("traffic_analyzer/templates_path", tp, std::string("/data/rvf/nfsroot/templates"));
+                    g_templates_path = tp;
+                }
                 if (ta_enabled) {
                     std::string templates_path, events_path;
                     int stationary_frames = 30;
                     float stationary_threshold = 0.005f;
-                    nh.param("traffic_analyzer/templates_path", templates_path, std::string("/data/rvf/nfsroot/templates"));
+                    templates_path = g_templates_path;
                     nh.param("traffic_analyzer/events_path", events_path, std::string("/data/rvf/nfsroot/events"));
                     nh.param("traffic_analyzer/stationary_frames", stationary_frames, 30);
                     nh.param("traffic_analyzer/stationary_threshold", stationary_threshold, 0.005f);
@@ -201,6 +208,10 @@ namespace infer_ns {
             } else {
                 infer_node->load_det_model(model_paths[0],dev_id, det_class, det_stride);
             }
+#elif USE_ASCEND
+            // ASCEND：det 模型加载统一在下方第二段平台分支处理
+            // （batch 模式用全局共享 pipeline 不加载；单帧模式每路独立加载；
+            //   由下方 if (!g_ascend_batch_mode || video_path) 控制，此处不再加载）
 #else
             infer_node->load_det_model(model_paths[0],dev_id, det_class, det_stride);
 #endif
@@ -214,11 +225,22 @@ namespace infer_ns {
                 infer_node->load_color_model(model_paths[1]);
             }
 #else
-            infer_node->load_abandon_model(model_paths[3],dev_id,abandon_class,abandon_stride);
+            // ASCEND：batch 模式使用全局共享 pipeline（不加载每路模型）；
+            // 单帧模式每路独立模型。视频(test)模式始终使用每路独立模型。
+            if (!g_ascend_batch_mode || !param.video_path.empty()) {
+                infer_node->load_det_model(model_paths[0],dev_id, det_class, det_stride);
+            }
 #endif
 
             // Start processing threads
             int thread_idx = next_thread_idx++;
+#if USE_ASCEND
+            // ASCEND SHM 模式下 SHM 读取线程与 processResult 线程都通过 camera_id_
+            // 索引 g_result_queues，必须在此设置（对齐 Sophon/RKNN/NVIDIA 分支）。
+            // 此前未设置导致 camera_id_ 保持默认 -1，vector::operator[](-1) 越界，
+            // 多路 SHM 模式下进程直接 SEGV。
+            infer_node->setCameraId(thread_idx);
+#endif
             // 确保全局队列足够大
             if (thread_idx >= (int)imgQueue.size()) {
                 imgQueue.resize(thread_idx + 1);
@@ -244,6 +266,14 @@ namespace infer_ns {
                 std::thread(&InferDet::processResult, infer_node).detach();
                 std::thread(&InferDet::publishThread, infer_node).detach();
             }
+#elif USE_ASCEND
+            // ASCEND：SHM 单帧模式由 SHM 读取线程推理；batch 模式由全局 pipeline 推理。
+            // 两种模式结果都推入 g_result_queues，由本线程消费跟踪+发布。
+            // 视频(test)模式走同步路径，不启动。
+            if (use_shm || (g_ascend_batch_mode && param.video_path.empty())) {
+                std::thread(&InferDet::processResult, infer_node).detach();
+                std::thread(&InferDet::publishThread, infer_node).detach();
+            }
 #endif
 #if USE_NVIDIA
             if (!g_nvidia_batch_mode) {
@@ -251,10 +281,16 @@ namespace infer_ns {
                 std::thread(&InferDet::vehicleColor, infer_node).detach();
                 std::thread(&InferDet::abandonDetect, infer_node).detach();
             }
+#elif USE_ASCEND
+            // ASCEND：抛洒物为全局共享模型（abandon_infer_thread 统一推理），
+            // 不启动每路 abandonDetect 线程
 #elif USE_RKNN
             // RKNN 颜色/抛洒物为全局共享，不再启动每路线程
 #elif !USE_SOPHON
-            std::thread(&InferDet::abandonDetect, infer_node).detach();
+            // 抛洒物检测线程同样受 enable_abandon_detect 开关控制
+            if (g_enable_abandon) {
+                std::thread(&InferDet::abandonDetect, infer_node).detach();
+            }
 #endif
 
             // Create subscribers (only for non-video mode)
@@ -483,6 +519,100 @@ namespace infer_ns {
             // 是否启用抛洒物检测 / 颜色分类（默认关闭；某些项目不需要）
             private_nh.param("enable_abandon_detect", g_enable_abandon, false);
             private_nh.param("enable_color_detect", g_enable_color, false);
+#if USE_SOPHON
+            // 抛洒物参考帧差分参数（Sophon 实验，检测未知/罕见类抛洒物）
+            private_nh.param("abandon_diff_enable", g_abandon_diff_enable, false);
+            private_nh.param("abandon_diff_scale", g_abandon_diff_scale, 0.5f);
+            private_nh.param("abandon_diff_thresh", g_abandon_diff_thresh, 25);
+            private_nh.param("abandon_diff_erode", g_abandon_diff_erode, 1);
+            private_nh.param("abandon_diff_dilate", g_abandon_diff_dilate, 3);
+            private_nh.param("abandon_diff_match_iou", g_abandon_diff_match_iou, 0.4f);
+            private_nh.param("abandon_diff_confirm_frames", g_abandon_diff_confirm_frames, 3);
+            private_nh.param("abandon_diff_confirm_time_sec", g_abandon_diff_confirm_time_sec, 3.0f);
+            private_nh.param("abandon_diff_drift_threshold", g_abandon_diff_drift_threshold, 0.01f);
+            private_nh.param("abandon_diff_refresh_sec", g_abandon_diff_refresh_sec, 300.0f);
+            private_nh.param("abandon_diff_refresh_foreground_ratio", g_abandon_diff_refresh_foreground_ratio, 0.02f);
+            private_nh.param("abandon_diff_area_min", g_abandon_diff_area_min, 200);
+            private_nh.param("abandon_diff_area_max", g_abandon_diff_area_max, 300000);
+            private_nh.param("abandon_diff_save_img", g_abandon_diff_save_img, true);
+            std::string abandon_diff_save_path;
+            private_nh.param("abandon_diff_save_path", abandon_diff_save_path,
+                             std::string("/data/rvf/infer_data/abandon_diff/"));
+            if (!abandon_diff_save_path.empty()) g_abandon_diff_save_path = abandon_diff_save_path;
+
+            // 抛洒物差分的每路多边形 ROI（按 pole_name+direction+focal_type 匹配相机）。
+            // points 为归一化坐标 0~1（相对帧宽高）的多边形顶点，仅在多边形内做差分。
+            struct DiffRoiEntry {
+                std::string pole, dir, focal;
+                bool enabled = false;
+                std::vector<std::pair<float, float>> pts;
+            };
+            std::vector<DiffRoiEntry> diff_roi_cfg;
+            XmlRpc::XmlRpcValue diff_roi_list;
+            if (private_nh.getParam("abandon_diff_roi", diff_roi_list)) {
+                if (diff_roi_list.getType() == XmlRpc::XmlRpcValue::TypeArray) {
+                    for (int i = 0; i < diff_roi_list.size(); i++) {
+                        DiffRoiEntry e;
+                        if (diff_roi_list[i].hasMember("pole_name"))
+                            e.pole = static_cast<std::string>(diff_roi_list[i]["pole_name"]);
+                        if (diff_roi_list[i].hasMember("direction"))
+                            e.dir = static_cast<std::string>(diff_roi_list[i]["direction"]);
+                        if (diff_roi_list[i].hasMember("focal_type"))
+                            e.focal = static_cast<std::string>(diff_roi_list[i]["focal_type"]);
+                        if (diff_roi_list[i].hasMember("enabled"))
+                            e.enabled = static_cast<bool>(diff_roi_list[i]["enabled"]);
+                        if (diff_roi_list[i].hasMember("points")) {
+                            XmlRpc::XmlRpcValue pts = diff_roi_list[i]["points"];
+                            if (pts.getType() == XmlRpc::XmlRpcValue::TypeArray) {
+                                for (int j = 0; j < pts.size(); j++) {
+                                    if (pts[j].getType() == XmlRpc::XmlRpcValue::TypeStruct &&
+                                        pts[j].hasMember("x") && pts[j].hasMember("y")) {
+                                        float x = static_cast<double>(pts[j]["x"]);
+                                        float y = static_cast<double>(pts[j]["y"]);
+                                        e.pts.emplace_back(x, y);
+                                    }
+                                }
+                            }
+                        }
+                        diff_roi_cfg.push_back(e);
+                        LOG_INFO("abandon_diff_roi: %s-%s-%s enabled=%d pts=%zu",
+                                 e.pole.c_str(), e.dir.c_str(), e.focal.c_str(),
+                                 (int)e.enabled, e.pts.size());
+                    }
+                }
+            }
+            // 轨迹自动 ROI 全局开关（默认开）：无手动配置时从车道模板自动构建路面多边形
+            private_nh.param("abandon_diff_roi_auto", g_abandon_diff_roi_auto, true);
+            g_abandon_diff_roi.resize(infer_params.size());
+            g_abandon_diff_roi_template_path.resize(infer_params.size());
+            for (size_t i = 0; i < infer_params.size(); i++) {
+                AbandonDiffRoi rc;
+                for (const auto& e : diff_roi_cfg) {
+                    if (e.enabled && e.pts.size() >= 3 &&
+                        e.pole == infer_params[i].pole_name &&
+                        e.dir == infer_params[i].camera_direction &&
+                        e.focal == infer_params[i].camera_type) {
+                        rc.has_cfg = true;
+                        rc.enabled = true;
+                        rc.points = e.pts;
+                        break;
+                    }
+                }
+                g_abandon_diff_roi[i] = rc;
+                if (rc.enabled)
+                    LOG_INFO("Camera[%zu] abandon_diff_roi enabled (pts=%zu): %s-%s-%s",
+                             i, rc.points.size(), infer_params[i].pole_name.c_str(),
+                             infer_params[i].camera_direction.c_str(), infer_params[i].camera_type.c_str());
+                // 记录该相机车道模板 JSON 路径（供轨迹自动 ROI；空串=无模板则回退全图）
+                g_abandon_diff_roi_template_path[i] =
+                    g_templates_path + "/" + infer_params[i].pole_name + "_"
+                    + infer_params[i].camera_type + "_"
+                    + infer_params[i].camera_direction + ".json";
+            }
+            LOG_INFO("abandon_diff_roi_auto=%d templates_path=%s",
+                     (int)g_abandon_diff_roi_auto, g_templates_path.c_str());
+#endif
+
             private_nh.param("write_flag", write_flag, write_flag);
             private_nh.param("save_img_flag", save_img_flag, save_img_flag);
 
@@ -601,6 +731,15 @@ namespace infer_ns {
                 }
             }
             if (num_devices == 0) num_devices = 1;
+            // ASCEND batch 模式配置（与 NVIDIA 的 batch_mode 同名键；默认 false=每路单帧并行）
+            private_nh.param("batch_mode", g_ascend_batch_mode, false);
+            private_nh.param("batch_size", g_ascend_batch_size, 4);
+            private_nh.param("pipeline_num", g_ascend_pipeline_num, 1);
+            if (g_ascend_pipeline_num < 1) g_ascend_pipeline_num = 1;
+            LOG_INFO("ASCEND batch_mode=%d batch_size=%d pipeline_num=%d",
+                     (int)g_ascend_batch_mode, g_ascend_batch_size, g_ascend_pipeline_num);
+            // 调试日志开关（debug_log: true 时输出统计/耗时类 DEBUG 日志）
+            private_nh.param("debug_log", g_debug_log, false);
 #elif USE_NVIDIA
             int num_devices = 0;
             cudaError_t cuda_ret = cudaGetDeviceCount(&num_devices);
@@ -695,6 +834,46 @@ namespace infer_ns {
             }
             if (g_enable_color) std::thread(color_infer_thread).detach();
             if (g_enable_abandon) std::thread(abandon_infer_thread).detach();
+#elif USE_ASCEND
+            // ASCEND 队列无条件按相机数初始化（此前用公有 nh 读 use_shm 判断导致队列
+            // size=0 越界崩溃；非 SHM 模式下这些队列不会被使用，提前 resize 无副作用）。
+            g_result_queues.resize(infer_params.size());
+            LOG_INFO("ASCEND mode: g_result_queues initialized (%zu cameras)", infer_params.size());
+
+            if (g_ascend_batch_mode) {
+                // batch 模式：创建全局共享动态 batch pipeline（参照 NVIDIA 方式），
+                // 模型须以 atc --dynamic_batch_size 转换，batch_size 须为列表中的值之一。
+                // pipeline_num 个实例各自独立模型+context，分摊 AI Core 并行
+                g_cam_frame_queues.resize(infer_params.size());
+                g_pipelines.resize(g_ascend_pipeline_num);
+                for (int p = 0; p < g_ascend_pipeline_num; p++) {
+                    auto ascend_pipeline = std::make_unique<AscendPipeline>();
+                    ascend_pipeline->setBatchSize(g_ascend_batch_size);
+                    ascend_pipeline->setDetectThresholds(conf_threshold, nms_threshold);
+                    int ret = ascend_pipeline->init(model_paths[0], 0);
+                    if (ret != 0) {
+                        LOG_ERROR("Global ASCEND batch pipeline[%d] init failed, ret=%d", p, ret);
+                    }
+                    g_pipelines[p] = std::move(ascend_pipeline);
+                }
+                int batch_size = g_ascend_batch_size;
+                LOG_INFO("Global ASCEND batch pipeline initialized, instances=%d batch_size=%d conf=%.2f nms=%.2f",
+                         g_ascend_pipeline_num, batch_size, conf_threshold, nms_threshold);
+                int effective_max_full = (max_full > 0) ? max_full : (int)infer_params.size();
+                for (int p = 0; p < g_ascend_pipeline_num; p++) {
+                    std::thread(batch_preprocess_thread, batch_size, effective_max_full, p).detach();
+                }
+                std::thread(batch_postprocess_thread).detach();
+            }
+
+            // 全局共享抛洒物模型：单帧/batch 模式均只加载 1 个实例（开关控制）
+            g_abandon_result_queues.resize(infer_params.size());
+            if (g_enable_abandon) {
+                g_abandon_model = std::make_unique<Detector>();
+                g_abandon_model->init(model_paths[3], 0, 3, 3);
+                LOG_INFO("Global abandon model initialized: %s", model_paths[3].c_str());
+                std::thread(abandon_infer_thread).detach();
+            }
 #elif USE_NVIDIA
             if (g_nvidia_batch_mode) {
                 // 创建全局共享的 NVIDIA batch pipeline

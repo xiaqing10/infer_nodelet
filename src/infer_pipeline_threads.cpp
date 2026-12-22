@@ -10,6 +10,14 @@
 #include <unordered_map>
 #include <algorithm>
 
+#if USE_SOPHON
+#include "sophon/abandon_diff.hpp"
+#include "sophon/abandon_roi.h"
+#include <sys/stat.h>
+#include <cerrno>
+#include <cstring>
+#endif
+
 #if USE_RKNN
 void rknn_infer_thread(int core_id) {
     LOG_INFO("[rknn_infer] thread started, core=%d", core_id);
@@ -44,9 +52,15 @@ void rknn_infer_thread(int core_id) {
         g_result_queues[fd.camera_id].Produce(std::move(cr));
     }
 }
-#elif USE_SOPHON || USE_NVIDIA
-void batch_preprocess_thread(int batch_size, int max_full) {
-    LOG_INFO("[batch_pre] thread started, batch_size=%d max_full=%d", batch_size, max_full);
+#elif USE_SOPHON || USE_NVIDIA || USE_ASCEND
+void batch_preprocess_thread(int batch_size, int max_full, int pipeline_idx) {
+    LOG_INFO("[batch_pre] thread started, batch_size=%d max_full=%d pipeline=%d",
+             batch_size, max_full, pipeline_idx);
+    // 多实例（ASCEND）：每个线程绑定自己的 pipeline 实例（独立模型+context），
+    // 从共享帧队列取帧，实现多 AI Core 并行；单实例平台（NVIDIA）走 g_pipeline
+    BatchPipeline* my_pipeline = g_pipelines.empty()
+        ? g_pipeline.get()
+        : g_pipelines[pipeline_idx % g_pipelines.size()].get();
     int num_cameras = g_cam_frame_queues.size();
     int round_start = 0;
 
@@ -241,7 +255,7 @@ void batch_preprocess_thread(int batch_size, int max_full) {
 
         InferResult ir;
         auto t_pre = std::chrono::steady_clock::now();
-        int ret = g_pipeline->preprocessAndForward(batch_frames, ir);
+        int ret = my_pipeline->preprocessAndForward(batch_frames, ir);
         auto t_end = std::chrono::steady_clock::now();
 #if USE_NVIDIA
         nvidia_pre_ms += std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_pre).count();
@@ -280,6 +294,11 @@ void batch_preprocess_thread(int batch_size, int max_full) {
 
 void batch_postprocess_thread() {
     LOG_INFO("[batch_post] thread started");
+    // 多实例（ASCEND）：postProcess 为纯 CPU 解析（不依赖实例内部状态），
+    // 用实例 0 即可；单实例平台（NVIDIA）走 g_pipeline
+    BatchPipeline* post_pipeline = g_pipelines.empty()
+        ? g_pipeline.get()
+        : g_pipelines[0].get();
 #if USE_NVIDIA
     long long nvidia_post_ms = 0;
     int nvidia_count = 0;
@@ -292,7 +311,7 @@ void batch_postprocess_thread() {
         }
 
         auto t_post = std::chrono::steady_clock::now();
-        int ret = g_pipeline->postProcess(ir);
+        int ret = post_pipeline->postProcess(ir);
         auto t_end = std::chrono::steady_clock::now();
 #if USE_NVIDIA
         nvidia_post_ms += std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_post).count();
@@ -336,6 +355,7 @@ void batch_postprocess_thread() {
 
 #if USE_SOPHON || USE_RKNN || USE_NVIDIA
 // 全局共享的颜色分类 worker：消费所有路相机提交的车俩 crop，路由结果回对应路
+// （ASCEND 无颜色分类功能，不编译此线程）
 void color_infer_thread() {
     LOG_INFO("[color_infer] thread started");
     auto last_log = std::chrono::steady_clock::now();
@@ -361,11 +381,51 @@ void color_infer_thread() {
         }
     }
 }
+#endif // USE_SOPHON || USE_RKNN || USE_NVIDIA (color_infer_thread)
 
 // 全局共享的抛洒物检测 worker：消费所有路相机提交的（帧+同帧det框），过滤后路由回对应路
+#if USE_SOPHON || USE_RKNN || USE_NVIDIA || USE_ASCEND
 void abandon_infer_thread() {
     LOG_INFO("[abandon_infer] thread started");
     auto last_log = std::chrono::steady_clock::now();
+#if USE_SOPHON
+    // 每路一个参考帧差分实例（Sophon 实验：检测未知/罕见类抛洒物）
+    std::vector<AbandonDiff> abandon_diffs(g_abandon_result_queues.size());
+    // 给每路设置多边形 ROI（排除天空/树线/路边护栏，仅路面区域做差分）
+    // 优先级：手动 abandon_diff_roi > 轨迹自动 ROI（从车道模板构建路面多边形）> 全图
+    for (size_t c = 0; c < abandon_diffs.size(); c++) {
+        bool manual = (c < g_abandon_diff_roi.size() && g_abandon_diff_roi[c].enabled);
+        if (manual) {
+            std::vector<cv::Point2f> pts;
+            for (const auto& p : g_abandon_diff_roi[c].points)
+                pts.emplace_back(p.first, p.second);
+            abandon_diffs[c].setRoi(pts);
+            LOG_INFO("[abandon_diff] camera[%zu] manual ROI polygon (pts=%zu)", c, pts.size());
+        } else if (g_abandon_diff_roi_auto &&
+                   c < g_abandon_diff_roi_template_path.size() &&
+                   !g_abandon_diff_roi_template_path[c].empty()) {
+            std::vector<cv::Point2f> pts =
+                buildRoadRoiFromTemplate(g_abandon_diff_roi_template_path[c]);
+            if (!pts.empty()) {
+                abandon_diffs[c].setRoi(pts);
+                LOG_INFO("[abandon_diff] camera[%zu] auto ROI from template (pts=%zu): %s",
+                         c, pts.size(), g_abandon_diff_roi_template_path[c].c_str());
+            } else {
+                LOG_INFO("[abandon_diff] camera[%zu] no template/ROI -> full frame: %s",
+                         c, g_abandon_diff_roi_template_path[c].c_str());
+            }
+        }
+    }
+    bool diff_save_path_ok = false;
+    if (g_abandon_diff_enable) {
+        if (mkdir(g_abandon_diff_save_path.c_str(), 0755) != 0 && errno != EEXIST) {
+            LOG_WARN("[abandon_diff] mkdir %s failed: %s",
+                     g_abandon_diff_save_path.c_str(), strerror(errno));
+        } else {
+            diff_save_path_ok = true;
+        }
+    }
+#endif
     while (ros::ok()) {
         AbandonInputData input_data;
         if (!g_abandon_queue.ConsumeSync(input_data)) {
@@ -397,6 +457,24 @@ void abandon_infer_thread() {
             }
         }
 
+#if USE_SOPHON
+        // 参考帧差分：检出未知/罕见类抛洒物（与类别无关），合并进结果
+        if (g_abandon_diff_enable) {
+            int cid = input_data.camera_id;
+            if (cid >= 0 && cid < (int)abandon_diffs.size()) {
+                AbandonDiff& ad = abandon_diffs[cid];
+                std::vector<DetectorRetData> diff_boxes =
+                    ad.process(img, input_data.data);
+                for (auto& b : diff_boxes) {
+                    filtered.push_back(std::move(b));
+                }
+                if (g_abandon_diff_save_img && diff_save_path_ok && !diff_boxes.empty()) {
+                    ad.drawAndSave(img, diff_boxes);
+                }
+            }
+        }
+#endif
+
         DetectorRetDatas results_data{{std::move(filtered)}};
         if (input_data.camera_id >= 0 && input_data.camera_id < (int)g_abandon_result_queues.size()) {
             g_abandon_result_queues[input_data.camera_id].Produce(std::move(results_data));
@@ -404,9 +482,9 @@ void abandon_infer_thread() {
 
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_log).count() >= 5) {
-            LOG_INFO("[abandon_queue] size=%zu/%d (capacity 16)", g_abandon_queue.size(), 16);
+            LOG_DEBUG("[abandon_queue] size=%zu/%d (capacity 16)", g_abandon_queue.size(), 16);
             last_log = now;
         }
     }
 }
-#endif // USE_SOPHON || USE_RKNN || USE_NVIDIA
+#endif // USE_SOPHON || USE_RKNN || USE_NVIDIA || USE_ASCEND

@@ -11,3 +11,6 @@ aipp_op{
     var_reci_chn_1: 0.00392156862745098
     var_reci_chn_2: 0.00392156862745098
 }
+
+
+ms-det-20250627-310P3-aipp.om  ms-det-batch-310P3.om 都能用，第一个是单batch的，第二个是kezhu转过来的多batch的。

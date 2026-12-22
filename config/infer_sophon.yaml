@@ -54,6 +54,46 @@ conf_threshold: 0.35
 nms_threshold: 0.45
 # abandon_rate: 抛洒物检测频率（每 abandon_rate 帧做一次抛洒物检测）
 abandon_rate: 15
+
+# ----------------------------------------------------------------------------
+# 4.1 抛洒物参考帧差分（Sophon 实验，检测未知/罕见类：轮胎/树枝/泡沫等）
+#     原理：当前帧 - 干净参考帧，找出"路面新出现的静止物"，与类别无关。
+#     仅当 abandon_diff_enable=true 且 enable_abandon_detect=true 时生效。
+#     建议先在部署位用现场画面调参（风抖配准、光照归一化、静止确认阈值）。
+# ----------------------------------------------------------------------------
+abandon_diff_enable: false                 # 总开关（默认关，避免未调参时引入虚警）
+abandon_diff_scale: 0.5                    # 降采样系数（越小越快，精度略降）
+abandon_diff_thresh: 25                    # 差分二值化阈值（越大越抗光照变化，但可能漏检）
+abandon_diff_erode: 1                      # 形态学开运算核半径（去噪）
+abandon_diff_dilate: 3                     # 形态学闭运算核半径（连接碎块）
+abandon_diff_match_iou: 0.4                # 候选框跨轮匹配 IoU
+abandon_diff_confirm_frames: 3             # 静止确认最少出现轮数（防车流/影子虚警）
+abandon_diff_confirm_time_sec: 3.0         # 静止确认最少持续秒数
+abandon_diff_drift_threshold: 0.01         # 配准失败判定（位移占比阈值，过大则跳过该轮）
+abandon_diff_refresh_sec: 300              # 参考帧定时刷新周期（秒，应对光照缓变）
+abandon_diff_refresh_foreground_ratio: 0.02  # 当前帧前景率低于该值时用其刷新参考帧
+abandon_diff_area_min: 200                 # 候选框最小面积（原图坐标）
+abandon_diff_area_max: 300000              # 候选框最大面积（原图坐标）
+abandon_diff_save_img: true                # 是否保存差分圈出的疑似抛洒物图片
+abandon_diff_save_path: /data/rvf/infer_data/abandon_diff/   # 保存目录
+
+# 抛洒物差分的 ROI 设置：仅在路面区域内做差分，排除天空/树线/路边护栏等。
+#
+# abandon_diff_roi_auto: 轨迹自动 ROI（默认 true）。
+#   系统根据历史车辆轨迹已学习出每路相机的车道模板（见 traffic_analyzer/templates_path），
+#   自动按"车辆行驶区域=路面"生成路面多边形（min/max 横向包络），无需每路手画。
+#   适用于项目/相机数量多、无法逐路手工标定的场景。关闭则依赖手动 abandon_diff_roi。
+abandon_diff_roi_auto: true
+
+# 手动每路多边形 ROI（可选，优先级高于自动 ROI）：仅在多边形内做差分。
+# 按 pole_name+direction+focal_type 精确匹配相机；points 为归一化坐标(0~1, 相对帧宽高)顶点。
+# 每条至少 3 个顶点；未匹配或未启用的相机回退到自动 ROI（或全图差分）。
+# 用法：个别相机自动 ROI 仍残留虚警时，手动圈出更精确的路面多边形覆盖之。
+abandon_diff_roi:
+  # - {pole_name: k569_500, direction: upstream, focal_type: short, enabled: true,
+  #    points: [{x: 0.1, y: 0.5}, {x: 0.9, y: 0.5}, {x: 0.9, y: 1.0}, {x: 0.1, y: 1.0}]}
+  # - {pole_name: k571_135, direction: downstream, focal_type: short, enabled: true,
+  #    points: [{x: 0.2, y: 0.45}, {x: 0.8, y: 0.45}, {x: 0.85, y: 1.0}, {x: 0.15, y: 1.0}]}
 # min_points_len: 轨迹保存的最小长度（点数）
 min_points_len: 40
 
